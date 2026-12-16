@@ -18,6 +18,8 @@
 // The finalizer owns the allocation lock independently of the Futex. It must
 // never retain the Futex or its C struct: either may be reclaimed before the
 // finalizer runs. Keeping the buffer here preserves it until it is unlocked.
+#define IO_EVENT_FUTEX_CLOSED_BIT (SIZE_MAX ^ (SIZE_MAX >> 1))
+
 struct IO_Event_Futex_Finalizer {
 	VALUE buffer;
 	uint32_t *address;
@@ -55,9 +57,9 @@ static VALUE IO_Event_Futex_Finalizer_release(VALUE self) {
 	struct IO_Event_Futex_Finalizer *finalizer = NULL;
 	TypedData_Get_Struct(self, struct IO_Event_Futex_Finalizer, &IO_Event_Futex_Finalizer_Type, finalizer);
 	if (!NIL_P(finalizer->buffer)) {
+		__atomic_store_n(&finalizer->address, NULL, __ATOMIC_RELEASE);
 		rb_io_buffer_unlock(finalizer->buffer);
 		RB_OBJ_WRITE(self, &finalizer->buffer, Qnil);
-		finalizer->address = NULL;
 	}
 	return Qnil;
 }
@@ -67,7 +69,10 @@ static VALUE IO_Event_Futex_Finalizer_call(VALUE self, VALUE object_id) {
 	TypedData_Get_Struct(self, struct IO_Event_Futex_Finalizer, &IO_Event_Futex_Finalizer_Type, finalizer);
 	// Ruby also invokes finalizers at shutdown, even for reachable objects.
 	// Never unlock memory still used by an outstanding kernel operation.
-	if (finalizer->waits) return Qnil;
+	size_t expected = 0;
+	if (!__atomic_compare_exchange_n(&finalizer->waits, &expected, IO_EVENT_FUTEX_CLOSED_BIT, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		return Qnil;
+	}
 	return IO_Event_Futex_Finalizer_release(self);
 }
 
@@ -244,25 +249,38 @@ static struct IO_Event_Futex_Finalizer *IO_Event_Futex_get(VALUE self) {
 	if (NIL_P(futex->finalizer)) rb_raise(rb_eIOError, "Futex is uninitialized!");
 	struct IO_Event_Futex_Finalizer *finalizer = NULL;
 	TypedData_Get_Struct(futex->finalizer, struct IO_Event_Futex_Finalizer, &IO_Event_Futex_Finalizer_Type, finalizer);
-	if (!finalizer->address) rb_raise(rb_eIOError, "Futex is closed!");
+	if (!__atomic_load_n(&finalizer->address, __ATOMIC_ACQUIRE)) rb_raise(rb_eIOError, "Futex is closed!");
 	return finalizer;
 }
 
 uint32_t *IO_Event_Futex_address(VALUE self) {
-	return IO_Event_Futex_get(self)->address;
+	uint32_t *address = __atomic_load_n(&IO_Event_Futex_get(self)->address, __ATOMIC_ACQUIRE);
+	if (!address) rb_raise(rb_eIOError, "Futex is closed!");
+	return address;
 }
 
 uint32_t *IO_Event_Futex_acquire(VALUE self) {
 	struct IO_Event_Futex_Finalizer *finalizer = IO_Event_Futex_get(self);
-	if (finalizer->waits == SIZE_MAX) rb_raise(rb_eRuntimeError, "Too many futex waits!");
-	finalizer->waits += 1;
-	return finalizer->address;
+	size_t waits = __atomic_load_n(&finalizer->waits, __ATOMIC_ACQUIRE);
+	while (true) {
+		if (waits & IO_EVENT_FUTEX_CLOSED_BIT) rb_raise(rb_eIOError, "Futex is closed!");
+		if (waits == (IO_EVENT_FUTEX_CLOSED_BIT - 1)) rb_raise(rb_eRuntimeError, "Too many futex waits!");
+		if (__atomic_compare_exchange_n(&finalizer->waits, &waits, waits + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			break;
+		}
+	}
+	uint32_t *address = __atomic_load_n(&finalizer->address, __ATOMIC_ACQUIRE);
+	if (!address) {
+		__atomic_sub_fetch(&finalizer->waits, 1, __ATOMIC_RELEASE);
+		rb_raise(rb_eIOError, "Futex is closed!");
+	}
+	return address;
 }
 
 void IO_Event_Futex_release(VALUE self) {
 	struct IO_Event_Futex_Finalizer *finalizer = IO_Event_Futex_get(self);
-	if (!finalizer->waits) rb_bug("IO_Event_Futex_release: no pending waits");
-	finalizer->waits -= 1;
+	size_t previous = __atomic_fetch_sub(&finalizer->waits, 1, __ATOMIC_RELEASE);
+	if ((previous & ~IO_EVENT_FUTEX_CLOSED_BIT) == 0) rb_bug("IO_Event_Futex_release: no pending waits");
 }
 
 static VALUE IO_Event_Futex_close(VALUE self) {
@@ -271,7 +289,11 @@ static VALUE IO_Event_Futex_close(VALUE self) {
 	if (NIL_P(futex->finalizer)) return Qnil;
 	struct IO_Event_Futex_Finalizer *finalizer = NULL;
 	TypedData_Get_Struct(futex->finalizer, struct IO_Event_Futex_Finalizer, &IO_Event_Futex_Finalizer_Type, finalizer);
-	if (finalizer->waits) rb_raise(rb_eIOError, "Cannot close a futex with pending waits!");
+	size_t expected = 0;
+	if (!__atomic_compare_exchange_n(&finalizer->waits, &expected, IO_EVENT_FUTEX_CLOSED_BIT, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		if (expected & IO_EVENT_FUTEX_CLOSED_BIT) return Qnil;
+		rb_raise(rb_eIOError, "Cannot close a futex with pending waits!");
+	}
 	return IO_Event_Futex_Finalizer_release(futex->finalizer);
 }
 
@@ -281,7 +303,7 @@ static VALUE IO_Event_Futex_closed_p(VALUE self) {
 	if (NIL_P(futex->finalizer)) return Qtrue;
 	struct IO_Event_Futex_Finalizer *finalizer = NULL;
 	TypedData_Get_Struct(futex->finalizer, struct IO_Event_Futex_Finalizer, &IO_Event_Futex_Finalizer_Type, finalizer);
-	return finalizer->address ? Qfalse : Qtrue;
+	return __atomic_load_n(&finalizer->address, __ATOMIC_ACQUIRE) ? Qfalse : Qtrue;
 }
 
 static VALUE IO_Event_Futex_initialize_copy(VALUE self, VALUE other) {
@@ -311,14 +333,22 @@ static void *IO_Event_Futex_blocking_wait_without_gvl(void *_arguments) {
 static VALUE IO_Event_Futex_blocking_wait_body(VALUE _arguments) {
 	struct IO_Event_Futex_BlockingWait *arguments = (void *)_arguments;
 	arguments->address = IO_Event_Futex_acquire(arguments->futex);
-	rb_thread_call_without_gvl(IO_Event_Futex_blocking_wait_without_gvl, arguments, RUBY_UBF_IO, 0);
 
-	if (arguments->result == 0) {
-		return Qtrue;
-	} else if (arguments->error == EAGAIN) {
-		return Qfalse;
-	} else {
-		rb_syserr_fail(arguments->error, "IO_Event_Futex_blocking_wait:futex");
+	while (true) {
+		arguments->result = -1;
+		arguments->error = EINTR;
+		rb_thread_call_without_gvl(IO_Event_Futex_blocking_wait_without_gvl, arguments, RUBY_UBF_IO, 0);
+
+		if (arguments->result == 0) {
+			return Qtrue;
+		} else if (arguments->error == EAGAIN) {
+			return Qfalse;
+		} else if (arguments->error == EINTR) {
+			rb_thread_check_ints();
+			continue;
+		} else {
+			rb_syserr_fail(arguments->error, "IO_Event_Futex_blocking_wait:futex");
+		}
 	}
 
 	return Qfalse;
@@ -388,14 +418,22 @@ static VALUE IO_Event_Futex_blocking_waitv_body(VALUE _arguments) {
 		arguments->vector[index].uaddr = (uintptr_t)IO_Event_Futex_acquire(RARRAY_AREF(arguments->futexes, index));
 		arguments->acquired += 1;
 	}
-	rb_thread_call_without_gvl(IO_Event_Futex_blocking_waitv_without_gvl, arguments, RUBY_UBF_IO, 0);
 
-	if (arguments->result >= 0) {
-		return INT2NUM(arguments->result);
-	} else if (arguments->error == EAGAIN) {
-		return Qnil;
-	} else {
-		rb_syserr_fail(arguments->error, "IO_Event_Futex_blocking_waitv:futex_waitv");
+	while (true) {
+		arguments->result = -1;
+		arguments->error = EINTR;
+		rb_thread_call_without_gvl(IO_Event_Futex_blocking_waitv_without_gvl, arguments, RUBY_UBF_IO, 0);
+
+		if (arguments->result >= 0) {
+			return INT2NUM(arguments->result);
+		} else if (arguments->error == EAGAIN) {
+			return Qnil;
+		} else if (arguments->error == EINTR) {
+			rb_thread_check_ints();
+			continue;
+		} else {
+			rb_syserr_fail(arguments->error, "IO_Event_Futex_blocking_waitv:futex_waitv");
+		}
 	}
 
 	return Qnil;
