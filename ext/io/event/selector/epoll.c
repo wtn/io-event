@@ -7,6 +7,7 @@
 #include "../array.h"
 
 #include <sys/epoll.h>
+#include <stdbool.h>
 #include <time.h>
 #include <errno.h>
 #include <unistd.h>
@@ -443,14 +444,29 @@ VALUE IO_Event_Selector_EPoll_ready_p(VALUE self) {
 struct process_wait_arguments {
 	struct IO_Event_Selector_EPoll *selector;
 	struct IO_Event_Selector_EPoll_Waiting *waiting;
-	int pid;
+	VALUE pid_value;
+	pid_t pid;
 	int flags;
 	int descriptor;
+	bool registered;
 };
 
 static
 VALUE process_wait_transfer(VALUE _arguments) {
 	struct process_wait_arguments *arguments = (struct process_wait_arguments *)_arguments;
+	
+	// `pidfd_open` (above) may be edge triggered, so we need to check if the process is already exited, and if so, return immediately, otherwise we will block indefinitely.
+	VALUE status = IO_Event_Selector_process_status_reap(arguments->pid, arguments->flags);
+	if (status != Qnil) {
+		return status;
+	}
+	
+	int result = IO_Event_Selector_EPoll_Waiting_register(arguments->selector, arguments->pid_value, arguments->descriptor, arguments->waiting);
+	
+	if (result == -1) {
+		rb_sys_fail("IO_Event_Selector_EPoll_process_wait:IO_Event_Selector_EPoll_Waiting_register");
+	}
+	arguments->registered = true;
 	
 	IO_Event_Selector_loop_yield(&arguments->selector->backend);
 	
@@ -465,9 +481,14 @@ static
 VALUE process_wait_ensure(VALUE _arguments) {
 	struct process_wait_arguments *arguments = (struct process_wait_arguments *)_arguments;
 	
-	close(arguments->descriptor);
+	if (arguments->registered) {
+		IO_Event_Selector_EPoll_Waiting_cancel(arguments->waiting);
+	}
 	
-	IO_Event_Selector_EPoll_Waiting_cancel(arguments->waiting);
+	if (arguments->descriptor >= 0) {
+		close(arguments->descriptor);
+		arguments->descriptor = -1;
+	}
 	
 	return Qnil;
 }
@@ -494,13 +515,6 @@ VALUE IO_Event_Selector_EPoll_process_wait(VALUE self, VALUE fiber, VALUE _pid, 
 	
 	rb_update_max_fd(descriptor);
 	
-	// `pidfd_open` (above) may be edge triggered, so we need to check if the process is already exited, and if so, return immediately, otherwise we will block indefinitely.
-	VALUE status = IO_Event_Selector_process_status_reap(pid, flags);
-	if (status != Qnil) {
-		close(descriptor);
-		return status;
-	}
-	
 	struct IO_Event_Selector_EPoll_Waiting waiting = {
 		.list = {.type = &IO_Event_Selector_EPoll_process_wait_list_type},
 		.fiber = fiber,
@@ -509,19 +523,14 @@ VALUE IO_Event_Selector_EPoll_process_wait(VALUE self, VALUE fiber, VALUE _pid, 
 	
 	RB_OBJ_WRITTEN(self, Qundef, fiber);
 	
-	int result = IO_Event_Selector_EPoll_Waiting_register(selector, _pid, descriptor, &waiting);
-	
-	if (result == -1) {
-		close(descriptor);
-		rb_sys_fail("IO_Event_Selector_EPoll_process_wait:IO_Event_Selector_EPoll_Waiting_register");
-	}
-	
 	struct process_wait_arguments process_wait_arguments = {
 		.selector = selector,
+		.waiting = &waiting,
+		.pid_value = _pid,
 		.pid = pid,
 		.flags = flags,
 		.descriptor = descriptor,
-		.waiting = &waiting,
+		.registered = false,
 	};
 	
 	return rb_ensure(process_wait_transfer, (VALUE)&process_wait_arguments, process_wait_ensure, (VALUE)&process_wait_arguments);
