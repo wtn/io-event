@@ -559,14 +559,53 @@ struct io_uring_sqe * io_get_sqe(struct IO_Event_Selector_URing *selector) {
 	return sqe;
 }
 
+struct cancel_sqe_arguments {
+	struct IO_Event_Selector_URing *selector;
+	struct io_uring_sqe *sqe;
+};
+
+static VALUE
+cancel_get_sqe(VALUE _arguments)
+{
+	struct cancel_sqe_arguments *arguments = (struct cancel_sqe_arguments *)_arguments;
+	arguments->sqe = io_get_sqe(arguments->selector);
+	return Qnil;
+}
+
 static
 void IO_Event_Selector_URing_Completion_cancel_async(struct IO_Event_Selector_URing *selector, struct IO_Event_Selector_URing_Completion *completion)
 {
 	if (completion->cancellation_pending) return;
 	
-	completion->cancellation_pending = true;
+	struct io_uring_sqe *sqe = io_uring_get_sqe(&selector->ring);
+	if (sqe == NULL) {
+		completion->cancellation_pending = true;
+		struct cancel_sqe_arguments arguments = {
+			.selector = selector,
+			.sqe = NULL,
+		};
+		int state = 0;
+		rb_protect(cancel_get_sqe, (VALUE)&arguments, &state);
+		if (state) {
+			completion->cancellation_pending = false;
+			if (!completion->operation_pending) {
+				IO_Event_Selector_URing_Completion_recycle(selector, completion);
+			}
+			rb_jump_tag(state);
+		}
+		sqe = arguments.sqe;
+		if (!completion->operation_pending) {
+			io_uring_prep_nop(sqe);
+			io_uring_sqe_set_data(sqe, NULL);
+			io_uring_submit_pending(selector);
+			completion->cancellation_pending = false;
+			IO_Event_Selector_URing_Completion_recycle(selector, completion);
+			return;
+		}
+	} else {
+		completion->cancellation_pending = true;
+	}
 	
-	struct io_uring_sqe *sqe = io_get_sqe(selector);
 	io_uring_prep_cancel(sqe, completion, 0);
 	io_uring_sqe_set_data64(sqe, IO_Event_Selector_URing_Completion_cancellation_data(completion));
 	io_uring_submit_pending(selector);
@@ -646,6 +685,7 @@ struct process_wait_arguments {
 	
 	pid_t pid;
 	int flags;
+	bool submitted;
 	
 #ifdef IO_EVENT_SELECTOR_URING_USE_WAITID
 	siginfo_t siginfo;
@@ -680,13 +720,36 @@ static inline int process_wait_status_from_siginfo(const siginfo_t *siginfo) {
 static
 VALUE process_wait_transfer(VALUE _arguments) {
 	struct process_wait_arguments *arguments = (struct process_wait_arguments *)_arguments;
+	struct IO_Event_Selector_URing *selector = arguments->selector;
+	
+	struct IO_Event_Selector_URing_Completion *completion = IO_Event_Selector_URing_Completion_acquire(selector, arguments->waiting);
+	struct io_uring_sqe *sqe = io_get_sqe(selector);
 	
 #ifdef IO_EVENT_SELECTOR_URING_USE_WAITID
-	IO_Event_Selector_loop_yield(&arguments->selector->backend);
+	id_t id;
+	idtype_t idtype = process_waitid_type(arguments->pid, &id);
+	if (DEBUG) fprintf(stderr, "IO_Event_Selector_URing_process_wait:io_uring_prep_waitid(fiber=%p, idtype=%d, id=%d, flags=%d)\n", (void*)arguments->waiting->fiber, idtype, (int)id, arguments->flags);
+#ifdef HAVE_RB_PROCESS_STATUS_FOR
+	// Reap the child directly; the completion contains enough information to construct the Ruby process status value:
+	io_uring_prep_waitid(sqe, idtype, id, &arguments->siginfo, WEXITED, 0);
+#else
+	// `WNOWAIT` leaves the child in a waitable state so we can reap it with `rb_process_status_wait` afterwards and build a correct `Process::Status`:
+	io_uring_prep_waitid(sqe, idtype, id, &arguments->siginfo, WEXITED | WNOWAIT, 0);
+#endif
+#else
+	if (DEBUG) fprintf(stderr, "IO_Event_Selector_URing_process_wait:io_uring_prep_poll_add(%p)\n", (void*)arguments->waiting->fiber);
+	io_uring_prep_poll_add(sqe, arguments->descriptor, POLLIN|POLLHUP|POLLERR);
+#endif
+	io_uring_sqe_set_data(sqe, completion);
+	arguments->submitted = true;
+	io_uring_submit_pending(selector);
+	
+#ifdef IO_EVENT_SELECTOR_URING_USE_WAITID
+	IO_Event_Selector_loop_yield(&selector->backend);
 	
 	if (arguments->waiting->completion) {
 		// The kernel may still write to siginfo or reap the child. Keep the C frame alive until the original operation completes, then distinguish cancellation from process completion:
-		IO_Event_Selector_URing_Waiting_cancel_and_wait(arguments->selector, arguments->waiting);
+		IO_Event_Selector_URing_Waiting_cancel_and_wait(selector, arguments->waiting);
 	}
 	
 	int32_t result = arguments->waiting->result;
@@ -713,7 +776,7 @@ VALUE process_wait_transfer(VALUE _arguments) {
 	return IO_Event_Selector_process_status_reap(arguments->siginfo.si_pid, arguments->flags);
 #endif
 #else
-	IO_Event_Selector_loop_yield(&arguments->selector->backend);
+	IO_Event_Selector_loop_yield(&selector->backend);
 	
 	if (arguments->waiting->result) {
 		return IO_Event_Selector_process_status_reap(arguments->pid, arguments->flags);
@@ -728,14 +791,25 @@ VALUE process_wait_ensure(VALUE _arguments) {
 	struct process_wait_arguments *arguments = (struct process_wait_arguments *)_arguments;
 	
 #ifdef IO_EVENT_SELECTOR_URING_USE_WAITID
-	// `waitid` may write to stack-backed siginfo while cancellation is pending:
-	IO_Event_Selector_URing_Waiting_cancel_and_wait(arguments->selector, arguments->waiting);
+	if (arguments->submitted) {
+		// `waitid` may write to stack-backed siginfo while cancellation is pending:
+		IO_Event_Selector_URing_Waiting_cancel_and_wait(arguments->selector, arguments->waiting);
+	} else if (arguments->waiting->completion) {
+		IO_Event_Selector_URing_Completion_complete(arguments->selector, arguments->waiting->completion);
+	}
 #else
-	if (arguments->waiting->completion) {
-		IO_Event_Selector_URing_Completion_cancel_async(arguments->selector, arguments->waiting->completion);
+	if (arguments->submitted) {
+		if (arguments->waiting->completion) {
+			IO_Event_Selector_URing_Completion_cancel_async(arguments->selector, arguments->waiting->completion);
+		}
+	} else if (arguments->waiting->completion) {
+		IO_Event_Selector_URing_Completion_complete(arguments->selector, arguments->waiting->completion);
 	}
 	
-	close(arguments->descriptor);
+	if (arguments->descriptor >= 0) {
+		close(arguments->descriptor);
+		arguments->descriptor = -1;
+	}
 	IO_Event_Selector_URing_Waiting_cancel(arguments->waiting);
 #endif
 	
@@ -768,39 +842,18 @@ VALUE IO_Event_Selector_URing_process_wait(VALUE self, VALUE fiber, VALUE _pid, 
 	
 	RB_OBJ_WRITTEN(self, Qundef, fiber);
 	
-	struct IO_Event_Selector_URing_Completion *completion = IO_Event_Selector_URing_Completion_acquire(selector, &waiting);
-	
 	struct process_wait_arguments process_wait_arguments = {
 		.selector = selector,
 		.waiting = &waiting,
 		.pid = pid,
 		.flags = flags,
+		.submitted = false,
 #ifdef IO_EVENT_SELECTOR_URING_USE_WAITID
 		.siginfo = {0},
 #else
 		.descriptor = descriptor,
 #endif
 	};
-	
-	struct io_uring_sqe *sqe = io_get_sqe(selector);
-	
-#ifdef IO_EVENT_SELECTOR_URING_USE_WAITID
-	id_t id;
-	idtype_t idtype = process_waitid_type(pid, &id);
-	if (DEBUG) fprintf(stderr, "IO_Event_Selector_URing_process_wait:io_uring_prep_waitid(fiber=%p, idtype=%d, id=%d, flags=%d)\n", (void*)fiber, idtype, (int)id, flags);
-#ifdef HAVE_RB_PROCESS_STATUS_FOR
-	// Reap the child directly; the completion contains enough information to construct the Ruby process status value:
-	io_uring_prep_waitid(sqe, idtype, id, &process_wait_arguments.siginfo, WEXITED, 0);
-#else
-	// `WNOWAIT` leaves the child in a waitable state so we can reap it with `rb_process_status_wait` afterwards and build a correct `Process::Status`:
-	io_uring_prep_waitid(sqe, idtype, id, &process_wait_arguments.siginfo, WEXITED | WNOWAIT, 0);
-#endif
-#else
-	if (DEBUG) fprintf(stderr, "IO_Event_Selector_URing_process_wait:io_uring_prep_poll_add(%p)\n", (void*)fiber);
-	io_uring_prep_poll_add(sqe, descriptor, POLLIN|POLLHUP|POLLERR);
-#endif
-	io_uring_sqe_set_data(sqe, completion);
-	io_uring_submit_pending(selector);
 	
 	return rb_ensure(process_wait_transfer, (VALUE)&process_wait_arguments, process_wait_ensure, (VALUE)&process_wait_arguments);
 }
@@ -1020,15 +1073,21 @@ int events_from_poll_flags(short flags) {
 struct io_wait_arguments {
 	struct IO_Event_Selector_URing *selector;
 	struct IO_Event_Selector_URing_Waiting *waiting;
+	int descriptor;
 	short flags;
+	bool submitted;
 };
 
 static
 VALUE io_wait_ensure(VALUE _arguments) {
 	struct io_wait_arguments *arguments = (struct io_wait_arguments *)_arguments;
 	
-	if (arguments->waiting->completion) {
-		IO_Event_Selector_URing_Completion_cancel_async(arguments->selector, arguments->waiting->completion);
+	if (arguments->submitted) {
+		if (arguments->waiting->completion) {
+			IO_Event_Selector_URing_Completion_cancel_async(arguments->selector, arguments->waiting->completion);
+		}
+	} else if (arguments->waiting->completion) {
+		IO_Event_Selector_URing_Completion_complete(arguments->selector, arguments->waiting->completion);
 	}
 	
 	IO_Event_Selector_URing_Waiting_cancel(arguments->waiting);
@@ -1040,6 +1099,14 @@ static
 VALUE io_wait_transfer(VALUE _arguments) {
 	struct io_wait_arguments *arguments = (struct io_wait_arguments *)_arguments;
 	struct IO_Event_Selector_URing *selector = arguments->selector;
+	
+	struct IO_Event_Selector_URing_Completion *completion = IO_Event_Selector_URing_Completion_acquire(selector, arguments->waiting);
+	struct io_uring_sqe *sqe = io_get_sqe(selector);
+	io_uring_prep_poll_add(sqe, arguments->descriptor, arguments->flags);
+	io_uring_sqe_set_data(sqe, completion);
+	arguments->submitted = true;
+	// If we are going to wait, we assume that we are waiting for a while:
+	io_uring_submit_pending(selector);
 	
 	IO_Event_Selector_loop_yield(&selector->backend);
 	
@@ -1073,18 +1140,12 @@ VALUE IO_Event_Selector_URing_io_wait(VALUE self, VALUE fiber, VALUE io, VALUE e
 	
 	RB_OBJ_WRITTEN(self, Qundef, fiber);
 	
-	struct IO_Event_Selector_URing_Completion *completion = IO_Event_Selector_URing_Completion_acquire(selector, &waiting);
-	
-	struct io_uring_sqe *sqe = io_get_sqe(selector);
-	io_uring_prep_poll_add(sqe, descriptor, flags);
-	io_uring_sqe_set_data(sqe, completion);
-	// If we are going to wait, we assume that we are waiting for a while:
-	io_uring_submit_pending(selector);
-	
 	struct io_wait_arguments io_wait_arguments = {
 		.selector = selector,
 		.waiting = &waiting,
-		.flags = flags
+		.descriptor = descriptor,
+		.flags = flags,
+		.submitted = false,
 	};
 	
 	return rb_ensure(io_wait_transfer, (VALUE)&io_wait_arguments, io_wait_ensure, (VALUE)&io_wait_arguments);
@@ -1119,6 +1180,7 @@ struct io_read_arguments {
 	off_t offset;
 	char *buffer;
 	size_t length;
+	bool submitted;
 };
 
 static VALUE
@@ -1127,11 +1189,14 @@ io_read_submit(VALUE _arguments)
 	struct io_read_arguments *arguments = (struct io_read_arguments *)_arguments;
 	struct IO_Event_Selector_URing *selector = arguments->selector;
 	
-	if (DEBUG) fprintf(stderr, "io_read_submit:io_uring_prep_read(waiting=%p, completion=%p, descriptor=%d, buffer=%p, length=%ld)\n", (void*)arguments->waiting, (void*)arguments->waiting->completion, arguments->descriptor, arguments->buffer, arguments->length);
+	struct IO_Event_Selector_URing_Completion *completion = IO_Event_Selector_URing_Completion_acquire(selector, arguments->waiting);
+	
+	if (DEBUG) fprintf(stderr, "io_read_submit:io_uring_prep_read(waiting=%p, completion=%p, descriptor=%d, buffer=%p, length=%ld)\n", (void*)arguments->waiting, (void*)completion, arguments->descriptor, arguments->buffer, arguments->length);
 	
 	struct io_uring_sqe *sqe = io_get_sqe(selector);
 	io_uring_prep_read(sqe, arguments->descriptor, arguments->buffer, arguments->length, arguments->offset);
-	io_uring_sqe_set_data(sqe, arguments->waiting->completion);
+	io_uring_sqe_set_data(sqe, completion);
+	arguments->submitted = true;
 	io_uring_submit_pending(selector);
 	
 	IO_Event_Selector_loop_yield(&selector->backend);
@@ -1145,7 +1210,11 @@ io_read_ensure(VALUE _arguments)
 	struct io_read_arguments *arguments = (struct io_read_arguments *)_arguments;
 	struct IO_Event_Selector_URing *selector = arguments->selector;
 	
-	IO_Event_Selector_URing_Waiting_cancel_and_wait(selector, arguments->waiting);
+	if (arguments->submitted) {
+		IO_Event_Selector_URing_Waiting_cancel_and_wait(selector, arguments->waiting);
+	} else if (arguments->waiting->completion) {
+		IO_Event_Selector_URing_Completion_complete(selector, arguments->waiting->completion);
+	}
 	
 	return Qnil;
 }
@@ -1159,15 +1228,14 @@ io_read(struct IO_Event_Selector_URing *selector, VALUE fiber, int descriptor, c
 	
 	RB_OBJ_WRITTEN(selector->backend.self, Qundef, fiber);
 	
-	IO_Event_Selector_URing_Completion_acquire(selector, &waiting);
-	
 	struct io_read_arguments io_read_arguments = {
 		.selector = selector,
 		.waiting = &waiting,
 		.descriptor = descriptor,
 		.offset = offset,
 		.buffer = buffer,
-		.length = length
+		.length = length,
+		.submitted = false,
 	};
 	
 	return RB_NUM2INT(
@@ -1386,6 +1454,7 @@ struct io_write_arguments {
 	off_t offset;
 	char *buffer;
 	size_t length;
+	bool submitted;
 };
 
 static VALUE
@@ -1394,11 +1463,14 @@ io_write_submit(VALUE _argument)
 	struct io_write_arguments *arguments = (struct io_write_arguments*)_argument;
 	struct IO_Event_Selector_URing *selector = arguments->selector;
 	
-	if (DEBUG) fprintf(stderr, "io_write_submit:io_uring_prep_write(waiting=%p, completion=%p, descriptor=%d, buffer=%p, length=%ld)\n", (void*)arguments->waiting, (void*)arguments->waiting->completion, arguments->descriptor, arguments->buffer, arguments->length);
+	struct IO_Event_Selector_URing_Completion *completion = IO_Event_Selector_URing_Completion_acquire(selector, arguments->waiting);
+	
+	if (DEBUG) fprintf(stderr, "io_write_submit:io_uring_prep_write(waiting=%p, completion=%p, descriptor=%d, buffer=%p, length=%ld)\n", (void*)arguments->waiting, (void*)completion, arguments->descriptor, arguments->buffer, arguments->length);
 	
 	struct io_uring_sqe *sqe = io_get_sqe(selector);
 	io_uring_prep_write(sqe, arguments->descriptor, arguments->buffer, arguments->length, arguments->offset);
-	io_uring_sqe_set_data(sqe, arguments->waiting->completion);
+	io_uring_sqe_set_data(sqe, completion);
+	arguments->submitted = true;
 	io_uring_submit_pending(selector);
 	
 	IO_Event_Selector_loop_yield(&selector->backend);
@@ -1412,7 +1484,11 @@ io_write_ensure(VALUE _argument)
 	struct io_write_arguments *arguments = (struct io_write_arguments*)_argument;
 	struct IO_Event_Selector_URing *selector = arguments->selector;
 	
-	IO_Event_Selector_URing_Waiting_cancel_and_wait(selector, arguments->waiting);
+	if (arguments->submitted) {
+		IO_Event_Selector_URing_Waiting_cancel_and_wait(selector, arguments->waiting);
+	} else if (arguments->waiting->completion) {
+		IO_Event_Selector_URing_Completion_complete(selector, arguments->waiting->completion);
+	}
 	
 	return Qnil;
 }
@@ -1426,8 +1502,6 @@ io_write(struct IO_Event_Selector_URing *selector, VALUE fiber, int descriptor, 
 	
 	RB_OBJ_WRITTEN(selector->backend.self, Qundef, fiber);
 	
-	IO_Event_Selector_URing_Completion_acquire(selector, &waiting);
-	
 	struct io_write_arguments arguments = {
 		.selector = selector,
 		.waiting = &waiting,
@@ -1435,6 +1509,7 @@ io_write(struct IO_Event_Selector_URing *selector, VALUE fiber, int descriptor, 
 		.offset = offset,
 		.buffer = buffer,
 		.length = length,
+		.submitted = false,
 	};
 	
 	return RB_NUM2INT(
