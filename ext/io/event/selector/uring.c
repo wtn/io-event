@@ -1760,51 +1760,51 @@ static inline
 unsigned select_process_completions(struct IO_Event_Selector_URing *selector) {
 	struct io_uring *ring = &selector->ring;
 	unsigned completed = 0;
-	unsigned head;
 	struct io_uring_cqe *cqe;
 	
-	if (DEBUG) {
+	if (DEBUG && ring->ring_fd >= 0) {
 		fprintf(stderr, "select_process_completions: selector=%p\n", (void*)selector);
 		IO_Event_Selector_URing_dump_completion_queue(selector);
 	}
 	
-	io_uring_for_each_cqe(ring, head, cqe) {
-		if (DEBUG_CQE) fprintf(stderr, "select_process_completions: cqe res=%d user_data=%p\n", cqe->res, (void*)cqe->user_data);
+	while (ring->ring_fd >= 0 && selector->owner == getpid() && io_uring_peek_cqe(ring, &cqe) == 0) {
+		uint64_t user_data = cqe->user_data;
+		int32_t res = cqe->res;
+		uint32_t flags = cqe->flags;
+		void *data_ptr = io_uring_cqe_get_data(cqe);
+		
+		if (DEBUG_CQE) fprintf(stderr, "select_process_completions: cqe res=%d user_data=%p\n", res, (void*)user_data);
 		
 		++completed;
+		io_uring_cqe_seen(ring, cqe);
 		
 		// If the operation was cancelled, or the operation has no user data:
-		if (cqe->user_data == 0 || cqe->user_data == LIBURING_UDATA_TIMEOUT) {
-			io_uring_cq_advance(ring, 1);
+		if (user_data == 0 || user_data == LIBURING_UDATA_TIMEOUT) {
 			continue;
 		}
 		
 		// Interrupt read completion — the read already consumed the counter.
 		// Clear the flag so the next blocking wait re-submits the read.
-		if (io_uring_cqe_get_data(cqe) == &selector->interrupt) {
+		if (data_ptr == &selector->interrupt) {
 			selector->wakeup_registered = 0;
-			io_uring_cq_advance(ring, 1);
 			continue;
 		}
 		
-		if (cqe->user_data & IO_EVENT_SELECTOR_URING_CANCELLATION_TAG) {
-			struct IO_Event_Selector_URing_Completion *completion = IO_Event_Selector_URing_Completion_from_cancellation_data(cqe->user_data);
+		if (user_data & IO_EVENT_SELECTOR_URING_CANCELLATION_TAG) {
+			struct IO_Event_Selector_URing_Completion *completion = IO_Event_Selector_URing_Completion_from_cancellation_data(user_data);
 			IO_Event_Selector_URing_Completion_cancellation_complete(selector, completion);
-			io_uring_cq_advance(ring, 1);
 			continue;
 		}
 		
-		struct IO_Event_Selector_URing_Completion *completion = (void*)cqe->user_data;
+		struct IO_Event_Selector_URing_Completion *completion = (void*)user_data;
 		struct IO_Event_Selector_URing_Waiting *waiting = completion->waiting;
 		
 		if (DEBUG) fprintf(stderr, "select_process_completions: completion=%p waiting=%p\n", (void*)completion, (void*)waiting);
 		
 		if (waiting) {
-			waiting->result = cqe->res;
-			waiting->flags = cqe->flags;
+			waiting->result = res;
+			waiting->flags = flags;
 		}
-		
-		io_uring_cq_advance(ring, 1);
 		
 		VALUE fiber = 0;
 		if (waiting && waiting->fiber) {
