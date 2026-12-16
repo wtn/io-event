@@ -108,6 +108,7 @@ struct IO_Event_Selector {
 };
 
 void IO_Event_Selector_initialize(struct IO_Event_Selector *backend, VALUE self, VALUE loop);
+void IO_Event_Selector_free(struct IO_Event_Selector *backend);
 
 // Whether the queue contains any entries other than flush placeholders.
 static inline

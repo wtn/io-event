@@ -165,6 +165,7 @@ void IO_Event_Selector_URing_Type_free(void *_selector)
 	
 	close_internal(selector);
 	
+	IO_Event_Selector_free(&selector->backend);
 	IO_Event_Array_free(&selector->completions);
 	
 	xfree(selector);
@@ -305,9 +306,11 @@ VALUE IO_Event_Selector_URing_allocate(VALUE self) {
 	struct IO_Event_Selector_URing *selector = NULL;
 	VALUE instance = TypedData_Make_Struct(self, struct IO_Event_Selector_URing, &IO_Event_Selector_URing_Type, selector);
 	
-	IO_Event_Selector_initialize(&selector->backend, self, Qnil);
+	IO_Event_Selector_initialize(&selector->backend, instance, Qnil);
 	selector->ring.ring_fd = -1;
 	selector->owner = 0;
+	selector->idle_duration.tv_sec = 0;
+	selector->idle_duration.tv_nsec = 0;
 	
 	selector->interrupt.descriptor = -1;
 	selector->wakeup_registered = 0;
@@ -326,6 +329,10 @@ VALUE IO_Event_Selector_URing_allocate(VALUE self) {
 VALUE IO_Event_Selector_URing_initialize(VALUE self, VALUE loop) {
 	struct IO_Event_Selector_URing *selector = NULL;
 	TypedData_Get_Struct(self, struct IO_Event_Selector_URing, &IO_Event_Selector_URing_Type, selector);
+	
+	if (selector->ring.ring_fd >= 0) {
+		rb_raise(rb_eRuntimeError, "Selector is already initialized!");
+	}
 	
 	IO_Event_Selector_initialize(&selector->backend, self, loop);
 	
@@ -384,6 +391,10 @@ VALUE IO_Event_Selector_URing_initialize(VALUE self, VALUE loop) {
 	}
 	
 	return self;
+}
+
+static VALUE IO_Event_Selector_URing_initialize_copy(VALUE self, VALUE other) {
+	rb_raise(rb_eTypeError, "Cannot copy selector!");
 }
 
 VALUE IO_Event_Selector_URing_loop(VALUE self) {
@@ -1899,7 +1910,7 @@ VALUE IO_Event_Selector_URing_wakeup(VALUE self) {
 	
 	// Wake the selector by signalling the interrupt. This is safe from any thread
 	// and never touches the ring's SQ, which is required for IORING_SETUP_SINGLE_ISSUER.
-	if (selector->backend.blocked) {
+	if (__atomic_load_n(&selector->backend.blocked, __ATOMIC_ACQUIRE)) {
 		IO_Event_Interrupt_signal(&selector->interrupt);
 		return Qtrue;
 	}
@@ -1909,8 +1920,12 @@ VALUE IO_Event_Selector_URing_wakeup(VALUE self) {
 
 #pragma mark - Native Methods
 
+#if defined(IO_EVENT_FUTEX) && defined(HAVE_IO_URING_PREP_FUTEX_WAIT)
 static int IO_Event_Selector_URing_futex_supported = 0;
+#if defined(IO_EVENT_FUTEX_WAITV) && defined(HAVE_IO_URING_PREP_FUTEX_WAITV)
 static int IO_Event_Selector_URing_futex_waitv_supported = 0;
+#endif
+#endif
 
 static int IO_Event_Selector_URing_supported_p(void) {
 	struct io_uring ring;
@@ -1968,6 +1983,7 @@ void Init_IO_Event_Selector_URing(VALUE IO_Event_Selector) {
 	
 	rb_define_alloc_func(IO_Event_Selector_URing, IO_Event_Selector_URing_allocate);
 	rb_define_method(IO_Event_Selector_URing, "initialize", IO_Event_Selector_URing_initialize, 1);
+	rb_define_method(IO_Event_Selector_URing, "initialize_copy", IO_Event_Selector_URing_initialize_copy, 1);
 	
 	rb_define_method(IO_Event_Selector_URing, "loop", IO_Event_Selector_URing_loop, 0);
 	rb_define_method(IO_Event_Selector_URing, "idle_duration", IO_Event_Selector_URing_idle_duration, 0);

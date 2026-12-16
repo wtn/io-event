@@ -34,7 +34,7 @@ static VALUE IO_Event_Selector_blocking_operation_fallback(VALUE callback_argume
 
 void IO_Event_Selector_blocking_operation(struct IO_Event_Selector *selector, void *(*function)(void *), void *data, rb_unblock_function_t *unblock_function, void *unblock_data) {
 	int state = 0;
-	selector->blocked = 1;
+	__atomic_store_n(&selector->blocked, 1, __ATOMIC_RELEASE);
 	
 #ifdef RB_NOGVL_PENDING_INTR_FAIL
 	rb_nogvl(function, data, unblock_function, unblock_data, RB_NOGVL_INTR_FAIL | RB_NOGVL_PENDING_INTR_FAIL);
@@ -57,7 +57,7 @@ void IO_Event_Selector_blocking_operation(struct IO_Event_Selector *selector, vo
 	rb_protect(IO_Event_Selector_blocking_operation_fallback, (VALUE)&arguments, &state);
 #endif
 	
-	selector->blocked = 0;
+	__atomic_store_n(&selector->blocked, 0, __ATOMIC_RELEASE);
 	
 	if (state) rb_jump_tag(state);
 }
@@ -173,7 +173,21 @@ void IO_Event_Selector_initialize(struct IO_Event_Selector *backend, VALUE self,
 	
 	backend->waiting = NULL;
 	backend->ready = NULL;
-	backend->blocked = 0;
+	__atomic_store_n(&backend->blocked, 0, __ATOMIC_RELAXED);
+}
+
+void IO_Event_Selector_free(struct IO_Event_Selector *backend) {
+	struct IO_Event_Selector_Queue *ready = backend->ready;
+	backend->ready = NULL;
+	backend->waiting = NULL;
+	
+	while (ready) {
+		struct IO_Event_Selector_Queue *next = ready->head;
+		if (ready->flags & IO_EVENT_SELECTOR_QUEUE_INTERNAL) {
+			xfree(ready);
+		}
+		ready = next;
+	}
 }
 
 VALUE IO_Event_Selector_loop_resume(struct IO_Event_Selector *backend, VALUE fiber, int argc, VALUE *argv) {

@@ -144,6 +144,7 @@ void IO_Event_Selector_EPoll_Type_free(void *_selector)
 	
 	close_internal(selector);
 	
+	IO_Event_Selector_free(&selector->backend);
 	IO_Event_Array_free(&selector->descriptors);
 	
 	xfree(selector);
@@ -312,9 +313,11 @@ VALUE IO_Event_Selector_EPoll_allocate(VALUE self) {
 	struct IO_Event_Selector_EPoll *selector = NULL;
 	VALUE instance = TypedData_Make_Struct(self, struct IO_Event_Selector_EPoll, &IO_Event_Selector_EPoll_Type, selector);
 	
-	IO_Event_Selector_initialize(&selector->backend, self, Qnil);
+	IO_Event_Selector_initialize(&selector->backend, instance, Qnil);
 	selector->descriptor = -1;
 	selector->owner = 0;
+	selector->idle_duration.tv_sec = 0;
+	selector->idle_duration.tv_nsec = 0;
 	selector->descriptors.element_initialize = IO_Event_Selector_EPoll_Descriptor_initialize;
 	selector->descriptors.element_free = IO_Event_Selector_EPoll_Descriptor_free;
 	IO_Event_Array_initialize(&selector->descriptors, IO_EVENT_ARRAY_DEFAULT_COUNT, sizeof(struct IO_Event_Selector_EPoll_Descriptor));
@@ -341,6 +344,10 @@ VALUE IO_Event_Selector_EPoll_initialize(VALUE self, VALUE loop) {
 	struct IO_Event_Selector_EPoll *selector = NULL;
 	TypedData_Get_Struct(self, struct IO_Event_Selector_EPoll, &IO_Event_Selector_EPoll_Type, selector);
 	
+	if (selector->descriptor >= 0) {
+		rb_raise(rb_eRuntimeError, "Selector is already initialized!");
+	}
+	
 	IO_Event_Selector_initialize(&selector->backend, self, loop);
 	int result = epoll_create1(EPOLL_CLOEXEC);
 	
@@ -357,6 +364,10 @@ VALUE IO_Event_Selector_EPoll_initialize(VALUE self, VALUE loop) {
 	IO_Event_Interrupt_add(&selector->interrupt, selector);
 	
 	return self;
+}
+
+static VALUE IO_Event_Selector_EPoll_initialize_copy(VALUE self, VALUE other) {
+	rb_raise(rb_eTypeError, "Cannot copy selector!");
 }
 
 VALUE IO_Event_Selector_EPoll_loop(VALUE self) {
@@ -1129,7 +1140,7 @@ VALUE IO_Event_Selector_EPoll_wakeup(VALUE self) {
 	TypedData_Get_Struct(self, struct IO_Event_Selector_EPoll, &IO_Event_Selector_EPoll_Type, selector);
 	
 	// If we are blocking, we can schedule a nop event to wake up the selector:
-	if (selector->backend.blocked) {
+	if (__atomic_load_n(&selector->backend.blocked, __ATOMIC_ACQUIRE)) {
 		IO_Event_Interrupt_signal(&selector->interrupt);
 		
 		return Qtrue;
@@ -1161,6 +1172,7 @@ void Init_IO_Event_Selector_EPoll(VALUE IO_Event_Selector) {
 	
 	rb_define_alloc_func(IO_Event_Selector_EPoll, IO_Event_Selector_EPoll_allocate);
 	rb_define_method(IO_Event_Selector_EPoll, "initialize", IO_Event_Selector_EPoll_initialize, 1);
+	rb_define_method(IO_Event_Selector_EPoll, "initialize_copy", IO_Event_Selector_EPoll_initialize_copy, 1);
 	
 	rb_define_method(IO_Event_Selector_EPoll, "loop", IO_Event_Selector_EPoll_loop, 0);
 	rb_define_method(IO_Event_Selector_EPoll, "idle_duration", IO_Event_Selector_EPoll_idle_duration, 0);
