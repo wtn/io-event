@@ -7,6 +7,7 @@
 #include "../array.h"
 
 #include <sys/epoll.h>
+#include <stdbool.h>
 #include <time.h>
 #include <errno.h>
 #include <unistd.h>
@@ -597,6 +598,8 @@ struct io_read_arguments {
 	VALUE self;
 	VALUE fiber;
 	VALUE io;
+	VALUE buffer;
+	bool locked;
 #endif
 	
 	int flags;
@@ -621,6 +624,10 @@ VALUE io_read_loop(VALUE _arguments) {
 	ssize_t result = read(arguments->descriptor, arguments->base, arguments->size);
 	return rb_fiber_scheduler_io_result(result, errno);
 #else
+	int descriptor = IO_Event_Selector_io_descriptor(arguments->io);
+	arguments->descriptor = descriptor;
+	arguments->flags = IO_Event_Selector_nonblock_set(descriptor);
+	
 	size_t length = arguments->length;
 	size_t total = 0;
 	
@@ -650,19 +657,27 @@ static
 VALUE io_read_ensure(VALUE _arguments) {
 	struct io_read_arguments *arguments = (struct io_read_arguments *)_arguments;
 	
-	IO_Event_Selector_nonblock_restore(arguments->descriptor, arguments->flags);
+	if (arguments->descriptor >= 0) {
+		IO_Event_Selector_nonblock_restore(arguments->descriptor, arguments->flags);
+	}
+#if RUBY_FIBER_SCHEDULER_VERSION < 4
+	if (arguments->locked) {
+		rb_io_buffer_unlock(arguments->buffer);
+		arguments->locked = false;
+	}
+#endif
 	
 	return Qnil;
 }
 
 VALUE IO_Event_Selector_EPoll_io_read(VALUE self, VALUE fiber, VALUE io, VALUE buffer, VALUE _first, VALUE _second) {
-	void *base;
-	size_t size;
-	rb_io_buffer_get_bytes_for_writing(buffer, &base, &size);
-	
 #if RUBY_FIBER_SCHEDULER_VERSION >= 4
 	size_t offset = NUM2SIZET(_first);
 	size_t length = NUM2SIZET(_second);
+	
+	void *base;
+	size_t size;
+	rb_io_buffer_get_bytes_for_writing(buffer, &base, &size);
 	
 	if (!IO_Event_Selector_valid_buffer_range(size, offset, length)) {
 		return rb_fiber_scheduler_io_result(-1, EINVAL);
@@ -672,9 +687,26 @@ VALUE IO_Event_Selector_EPoll_io_read(VALUE self, VALUE fiber, VALUE io, VALUE b
 	
 	base = (char*)base + offset;
 	size = length;
+	
+	int descriptor = IO_Event_Selector_io_descriptor(io);
+	
+	struct io_read_arguments io_read_arguments = {
+		.flags = IO_Event_Selector_nonblock_set(descriptor),
+		.descriptor = descriptor,
+		.base = base,
+		.size = size,
+	};
+	
+	RB_OBJ_WRITTEN(self, Qundef, fiber);
+	
+	return rb_ensure(io_read_loop, (VALUE)&io_read_arguments, io_read_ensure, (VALUE)&io_read_arguments);
 #else
 	size_t length = NUM2SIZET(_first);
 	size_t offset = NUM2SIZET(_second);
+	
+	void *base;
+	size_t size;
+	rb_io_buffer_get_bytes_for_writing(buffer, &base, &size);
 	
 	if (offset > size) {
 		return rb_fiber_scheduler_io_result(-1, EINVAL);
@@ -682,31 +714,34 @@ VALUE IO_Event_Selector_EPoll_io_read(VALUE self, VALUE fiber, VALUE io, VALUE b
 		return rb_fiber_scheduler_io_result(0, 0);
 	}
 	
+	enum rb_io_buffer_flags buffer_flags = rb_io_buffer_get_bytes(buffer, &base, &size);
+	bool locked = !(buffer_flags & RB_IO_BUFFER_LOCKED);
+	if (locked) {
+		rb_io_buffer_lock(buffer);
+	}
+	
 	base = (char*)base + offset;
 	size -= offset;
-#endif
-	
-	int descriptor = IO_Event_Selector_io_descriptor(io);
 	
 	struct io_read_arguments io_read_arguments = {
-#if RUBY_FIBER_SCHEDULER_VERSION < 4
 		.self = self,
 		.fiber = fiber,
 		.io = io,
-#endif
-		
-		.flags = IO_Event_Selector_nonblock_set(descriptor),
-		.descriptor = descriptor,
+		.buffer = buffer,
+		.locked = locked,
+		.flags = 0,
+		.descriptor = -1,
 		.base = base,
 		.size = size,
-#if RUBY_FIBER_SCHEDULER_VERSION < 4
 		.length = length,
-#endif
 	};
 	
 	RB_OBJ_WRITTEN(self, Qundef, fiber);
 	
-	return rb_ensure(io_read_loop, (VALUE)&io_read_arguments, io_read_ensure, (VALUE)&io_read_arguments);
+	VALUE result = rb_ensure(io_read_loop, (VALUE)&io_read_arguments, io_read_ensure, (VALUE)&io_read_arguments);
+	RB_GC_GUARD(buffer);
+	return result;
+#endif
 }
 
 #if RUBY_FIBER_SCHEDULER_VERSION < 4
@@ -729,6 +764,8 @@ struct io_write_arguments {
 	VALUE self;
 	VALUE fiber;
 	VALUE io;
+	VALUE buffer;
+	bool locked;
 #endif
 	
 	int flags;
@@ -753,6 +790,10 @@ VALUE io_write_loop(VALUE _arguments) {
 	ssize_t result = write(arguments->descriptor, arguments->base, arguments->size);
 	return rb_fiber_scheduler_io_result(result, errno);
 #else
+	int descriptor = IO_Event_Selector_io_descriptor(arguments->io);
+	arguments->descriptor = descriptor;
+	arguments->flags = IO_Event_Selector_nonblock_set(descriptor);
+	
 	size_t length = arguments->length;
 	size_t total = 0;
 	
@@ -782,19 +823,27 @@ static
 VALUE io_write_ensure(VALUE _arguments) {
 	struct io_write_arguments *arguments = (struct io_write_arguments *)_arguments;
 	
-	IO_Event_Selector_nonblock_restore(arguments->descriptor, arguments->flags);
+	if (arguments->descriptor >= 0) {
+		IO_Event_Selector_nonblock_restore(arguments->descriptor, arguments->flags);
+	}
+#if RUBY_FIBER_SCHEDULER_VERSION < 4
+	if (arguments->locked) {
+		rb_io_buffer_unlock(arguments->buffer);
+		arguments->locked = false;
+	}
+#endif
 	
 	return Qnil;
 };
 
 VALUE IO_Event_Selector_EPoll_io_write(VALUE self, VALUE fiber, VALUE io, VALUE buffer, VALUE _first, VALUE _second) {
-	const void *base;
-	size_t size;
-	rb_io_buffer_get_bytes_for_reading(buffer, &base, &size);
-	
 #if RUBY_FIBER_SCHEDULER_VERSION >= 4
 	size_t offset = NUM2SIZET(_first);
 	size_t length = NUM2SIZET(_second);
+	
+	const void *base;
+	size_t size;
+	rb_io_buffer_get_bytes_for_reading(buffer, &base, &size);
 	
 	if (!IO_Event_Selector_valid_buffer_range(size, offset, length)) {
 		return rb_fiber_scheduler_io_result(-1, EINVAL);
@@ -804,9 +853,26 @@ VALUE IO_Event_Selector_EPoll_io_write(VALUE self, VALUE fiber, VALUE io, VALUE 
 	
 	base = (const char*)base + offset;
 	size = length;
+	
+	int descriptor = IO_Event_Selector_io_descriptor(io);
+	
+	struct io_write_arguments io_write_arguments = {
+		.flags = IO_Event_Selector_nonblock_set(descriptor),
+		.descriptor = descriptor,
+		.base = base,
+		.size = size,
+	};
+	
+	RB_OBJ_WRITTEN(self, Qundef, fiber);
+	
+	return rb_ensure(io_write_loop, (VALUE)&io_write_arguments, io_write_ensure, (VALUE)&io_write_arguments);
 #else
 	size_t length = NUM2SIZET(_first);
 	size_t offset = NUM2SIZET(_second);
+	
+	const void *base;
+	size_t size;
+	rb_io_buffer_get_bytes_for_reading(buffer, &base, &size);
 	
 	if (length > size) {
 		rb_raise(rb_eRuntimeError, "Length exceeds size of buffer!");
@@ -818,31 +884,36 @@ VALUE IO_Event_Selector_EPoll_io_write(VALUE self, VALUE fiber, VALUE io, VALUE 
 		return rb_fiber_scheduler_io_result(0, 0);
 	}
 	
+	void *raw_base;
+	size_t raw_size;
+	enum rb_io_buffer_flags buffer_flags = rb_io_buffer_get_bytes(buffer, &raw_base, &raw_size);
+	bool locked = !(buffer_flags & RB_IO_BUFFER_LOCKED);
+	if (locked) {
+		rb_io_buffer_lock(buffer);
+	}
+	
 	base = (const char*)base + offset;
 	size -= offset;
-#endif
-	
-	int descriptor = IO_Event_Selector_io_descriptor(io);
 	
 	struct io_write_arguments io_write_arguments = {
-#if RUBY_FIBER_SCHEDULER_VERSION < 4
 		.self = self,
 		.fiber = fiber,
 		.io = io,
-#endif
-		
-		.flags = IO_Event_Selector_nonblock_set(descriptor),
-		.descriptor = descriptor,
+		.buffer = buffer,
+		.locked = locked,
+		.flags = 0,
+		.descriptor = -1,
 		.base = base,
 		.size = size,
-#if RUBY_FIBER_SCHEDULER_VERSION < 4
 		.length = length,
-#endif
 	};
 	
 	RB_OBJ_WRITTEN(self, Qundef, fiber);
 	
-	return rb_ensure(io_write_loop, (VALUE)&io_write_arguments, io_write_ensure, (VALUE)&io_write_arguments);
+	VALUE result = rb_ensure(io_write_loop, (VALUE)&io_write_arguments, io_write_ensure, (VALUE)&io_write_arguments);
+	RB_GC_GUARD(buffer);
+	return result;
+#endif
 }
 
 #if RUBY_FIBER_SCHEDULER_VERSION < 4

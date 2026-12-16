@@ -1231,6 +1231,79 @@ io_read_locked(void *base, size_t size, VALUE _arguments)
 	
 	return rb_fiber_scheduler_io_result(completion, 0);
 }
+#else
+struct io_read_compat_arguments {
+	VALUE self;
+	struct IO_Event_Selector_URing *selector;
+	VALUE fiber;
+	VALUE io;
+	VALUE buffer;
+	char *base;
+	size_t size;
+	size_t length;
+	size_t offset;
+	off_t from;
+	bool positional;
+	bool locked;
+};
+
+static VALUE
+io_read_compat_body(VALUE _arguments)
+{
+	struct io_read_compat_arguments *arguments = (struct io_read_compat_arguments *)_arguments;
+	struct IO_Event_Selector_URing *selector = arguments->selector;
+	
+	int descriptor = IO_Event_Selector_io_descriptor(arguments->io);
+	off_t from = arguments->positional ? arguments->from : io_seekable(descriptor);
+	size_t offset = arguments->offset;
+	size_t size = arguments->size;
+	size_t length = arguments->length;
+	size_t total = 0;
+	size_t maximum_size = size - offset;
+	
+	if (!arguments->positional && !length) {
+		int state = IO_Event_Selector_nonblock_set(descriptor);
+		
+		ssize_t result = read(descriptor, arguments->base + offset, maximum_size);
+		int error = errno;
+		
+		IO_Event_Selector_nonblock_restore(descriptor, state);
+		return rb_fiber_scheduler_io_result(result, error);
+	}
+	
+	while (maximum_size) {
+		int result = io_read(selector, arguments->fiber, descriptor, arguments->base + offset, maximum_size, from);
+		
+		if (result > 0) {
+			total += result;
+			offset += result;
+			if (arguments->positional) from += result;
+			if ((size_t)result >= length) break;
+			length -= result;
+		} else if (result == 0) {
+			break;
+		} else if (length > 0 && IO_Event_try_again(-result)) {
+			IO_Event_Selector_URing_io_wait(arguments->self, arguments->fiber, arguments->io, RB_INT2NUM(IO_EVENT_READABLE));
+		} else {
+			return rb_fiber_scheduler_io_result(-1, -result);
+		}
+		
+		maximum_size = size - offset;
+	}
+	
+	return rb_fiber_scheduler_io_result(total, 0);
+}
+
+static VALUE
+io_read_compat_ensure(VALUE _arguments)
+{
+	struct io_read_compat_arguments *arguments = (struct io_read_compat_arguments *)_arguments;
+	if (arguments->locked) {
+		rb_io_buffer_unlock(arguments->buffer);
+		arguments->locked = false;
+	}
+	return Qnil;
+}
 #endif
 
 VALUE IO_Event_Selector_URing_io_read(VALUE self, VALUE fiber, VALUE io, VALUE buffer, VALUE _first, VALUE _second) {
@@ -1249,13 +1322,12 @@ VALUE IO_Event_Selector_URing_io_read(VALUE self, VALUE fiber, VALUE io, VALUE b
 	
 	return rb_io_buffer_locked_for_writing(buffer, io_read_locked, (VALUE)&arguments);
 #else
+	size_t length = NUM2SIZET(_first);
+	size_t offset = NUM2SIZET(_second);
+	
 	void *base;
 	size_t size;
 	rb_io_buffer_get_bytes_for_writing(buffer, &base, &size);
-	
-	size_t length = NUM2SIZET(_first);
-	size_t offset = NUM2SIZET(_second);
-	size_t total = 0;
 	
 	// Ensure offset is within the bounds of the buffer to avoid size_t underflow and out-of-bounds pointer arithmetic on (char *)base + offset.
 	if (offset > size) {
@@ -1264,43 +1336,30 @@ VALUE IO_Event_Selector_URing_io_read(VALUE self, VALUE fiber, VALUE io, VALUE b
 		return rb_fiber_scheduler_io_result(0, 0);
 	}
 	
-	int descriptor = IO_Event_Selector_io_descriptor(io);
-	off_t from = io_seekable(descriptor);
-	size_t maximum_size = size - offset;
-	
-	// Are we performing a non-blocking read?
-	if (!length) {
-		// If the (maximum) length is zero, that indicates we just want to read whatever is available without blocking.
-		// If we schedule this read into the URing, it will block until data is available, rather than returning immediately.
-		int state = IO_Event_Selector_nonblock_set(descriptor);
-		
-		int result = read(descriptor, (char*)base+offset, maximum_size);
-		int error = errno;
-		
-		IO_Event_Selector_nonblock_restore(descriptor, state);
-		return rb_fiber_scheduler_io_result(result, error);
+	enum rb_io_buffer_flags buffer_flags = rb_io_buffer_get_bytes(buffer, &base, &size);
+	bool locked = !(buffer_flags & RB_IO_BUFFER_LOCKED);
+	if (locked) {
+		rb_io_buffer_lock(buffer);
 	}
 	
-	while (maximum_size) {
-		int result = io_read(selector, fiber, descriptor, (char*)base+offset, maximum_size, from);
-		
-		if (result > 0) {
-			total += result;
-			offset += result;
-			if ((size_t)result >= length) break;
-			length -= result;
-		} else if (result == 0) {
-			break;
-		} else if (length > 0 && IO_Event_try_again(-result)) {
-			IO_Event_Selector_URing_io_wait(self, fiber, io, RB_INT2NUM(IO_EVENT_READABLE));
-		} else {
-			return rb_fiber_scheduler_io_result(-1, -result);
-		}
-		
-		maximum_size = size - offset;
-	}
+	struct io_read_compat_arguments arguments = {
+		.self = self,
+		.selector = selector,
+		.fiber = fiber,
+		.io = io,
+		.buffer = buffer,
+		.base = (char *)base,
+		.size = size,
+		.length = length,
+		.offset = offset,
+		.from = 0,
+		.positional = false,
+		.locked = locked,
+	};
 	
-	return rb_fiber_scheduler_io_result(total, 0);
+	VALUE result = rb_ensure(io_read_compat_body, (VALUE)&arguments, io_read_compat_ensure, (VALUE)&arguments);
+	RB_GC_GUARD(buffer);
+	return result;
 #endif
 }
 
@@ -1336,13 +1395,13 @@ VALUE IO_Event_Selector_URing_io_pread(VALUE self, VALUE fiber, VALUE io, VALUE 
 	
 	return rb_io_buffer_locked_for_writing(buffer, io_read_locked, (VALUE)&arguments);
 #else
+	off_t from = NUM2OFFT(_from);
+	size_t length = NUM2SIZET(_first);
+	size_t offset = NUM2SIZET(_second);
+	
 	void *base;
 	size_t size;
 	rb_io_buffer_get_bytes_for_writing(buffer, &base, &size);
-	
-	size_t length = NUM2SIZET(_first);
-	size_t offset = NUM2SIZET(_second);
-	size_t total = 0;
 	
 	// Ensure offset is within the bounds of the buffer to avoid size_t underflow and out-of-bounds pointer arithmetic on (char *)base + offset.
 	if (offset > size) {
@@ -1350,30 +1409,31 @@ VALUE IO_Event_Selector_URing_io_pread(VALUE self, VALUE fiber, VALUE io, VALUE 
 	} else if (offset == size) {
 		return rb_fiber_scheduler_io_result(0, 0);
 	}
-	off_t from = NUM2OFFT(_from);
-	int descriptor = IO_Event_Selector_io_descriptor(io);
-	size_t maximum_size = size - offset;
-	while (maximum_size) {
-		int result = io_read(selector, fiber, descriptor, (char*)base+offset, maximum_size, from);
-		
-		if (result > 0) {
-			total += result;
-			offset += result;
-			from += result;
-			if ((size_t)result >= length) break;
-			length -= result;
-		} else if (result == 0) {
-			break;
-		} else if (length > 0 && IO_Event_try_again(-result)) {
-			IO_Event_Selector_URing_io_wait(self, fiber, io, RB_INT2NUM(IO_EVENT_READABLE));
-		} else {
-			return rb_fiber_scheduler_io_result(-1, -result);
-		}
-		
-		maximum_size = size - offset;
+	
+	enum rb_io_buffer_flags buffer_flags = rb_io_buffer_get_bytes(buffer, &base, &size);
+	bool locked = !(buffer_flags & RB_IO_BUFFER_LOCKED);
+	if (locked) {
+		rb_io_buffer_lock(buffer);
 	}
 	
-	return rb_fiber_scheduler_io_result(total, 0);
+	struct io_read_compat_arguments arguments = {
+		.self = self,
+		.selector = selector,
+		.fiber = fiber,
+		.io = io,
+		.buffer = buffer,
+		.base = (char *)base,
+		.size = size,
+		.length = length,
+		.offset = offset,
+		.from = from,
+		.positional = true,
+		.locked = locked,
+	};
+	
+	VALUE result = rb_ensure(io_read_compat_body, (VALUE)&arguments, io_read_compat_ensure, (VALUE)&arguments);
+	RB_GC_GUARD(buffer);
+	return result;
 #endif
 }
 
@@ -1498,6 +1558,69 @@ io_write_locked(const void *base, size_t size, VALUE _arguments)
 	
 	return rb_fiber_scheduler_io_result(completion, 0);
 }
+#else
+struct io_write_compat_arguments {
+	VALUE self;
+	struct IO_Event_Selector_URing *selector;
+	VALUE fiber;
+	VALUE io;
+	VALUE buffer;
+	const char *base;
+	size_t size;
+	size_t length;
+	size_t offset;
+	off_t from;
+	bool positional;
+	bool locked;
+};
+
+static VALUE
+io_write_compat_body(VALUE _arguments)
+{
+	struct io_write_compat_arguments *arguments = (struct io_write_compat_arguments *)_arguments;
+	struct IO_Event_Selector_URing *selector = arguments->selector;
+	
+	int descriptor = IO_Event_Selector_io_descriptor(arguments->io);
+	off_t from = arguments->positional ? arguments->from : io_seekable(descriptor);
+	size_t offset = arguments->offset;
+	size_t size = arguments->size;
+	size_t length = arguments->length;
+	size_t total = 0;
+	size_t maximum_size = size - offset;
+	
+	while (maximum_size) {
+		int result = io_write(selector, arguments->fiber, descriptor, (char *)(arguments->base + offset), maximum_size, from);
+		
+		if (result > 0) {
+			total += result;
+			offset += result;
+			if (arguments->positional) from += result;
+			if ((size_t)result >= length) break;
+			length -= result;
+		} else if (result == 0) {
+			break;
+		} else if (length > 0 && IO_Event_try_again(-result)) {
+			IO_Event_Selector_URing_io_wait(arguments->self, arguments->fiber, arguments->io, RB_INT2NUM(IO_EVENT_WRITABLE));
+		} else {
+			return rb_fiber_scheduler_io_result(-1, -result);
+		}
+		
+		maximum_size = size - offset;
+	}
+	
+	return rb_fiber_scheduler_io_result(total, 0);
+}
+
+static VALUE
+io_write_compat_ensure(VALUE _arguments)
+{
+	struct io_write_compat_arguments *arguments = (struct io_write_compat_arguments *)_arguments;
+	if (arguments->locked) {
+		rb_io_buffer_unlock(arguments->buffer);
+		arguments->locked = false;
+	}
+	return Qnil;
+}
 #endif
 
 VALUE IO_Event_Selector_URing_io_write(VALUE self, VALUE fiber, VALUE io, VALUE buffer, VALUE _first, VALUE _second) {
@@ -1516,13 +1639,12 @@ VALUE IO_Event_Selector_URing_io_write(VALUE self, VALUE fiber, VALUE io, VALUE 
 	
 	return rb_io_buffer_locked_for_reading(buffer, io_write_locked, (VALUE)&arguments);
 #else
+	size_t length = NUM2SIZET(_first);
+	size_t offset = NUM2SIZET(_second);
+	
 	const void *base;
 	size_t size;
 	rb_io_buffer_get_bytes_for_reading(buffer, &base, &size);
-	
-	size_t length = NUM2SIZET(_first);
-	size_t offset = NUM2SIZET(_second);
-	size_t total = 0;
 	
 	if (length > size) {
 		rb_raise(rb_eRuntimeError, "Length exceeds size of buffer!");
@@ -1535,29 +1657,32 @@ VALUE IO_Event_Selector_URing_io_write(VALUE self, VALUE fiber, VALUE io, VALUE 
 		return rb_fiber_scheduler_io_result(0, 0);
 	}
 	
-	int descriptor = IO_Event_Selector_io_descriptor(io);
-	off_t from = io_seekable(descriptor);
-	size_t maximum_size = size - offset;
-	while (maximum_size) {
-		int result = io_write(selector, fiber, descriptor, (char*)base+offset, maximum_size, from);
-		
-		if (result > 0) {
-			total += result;
-			offset += result;
-			if ((size_t)result >= length) break;
-			length -= result;
-		} else if (result == 0) {
-			break;
-		} else if (length > 0 && IO_Event_try_again(-result)) {
-			IO_Event_Selector_URing_io_wait(self, fiber, io, RB_INT2NUM(IO_EVENT_WRITABLE));
-		} else {
-			return rb_fiber_scheduler_io_result(-1, -result);
-		}
-		
-		maximum_size = size - offset;
+	void *raw_base;
+	size_t raw_size;
+	enum rb_io_buffer_flags buffer_flags = rb_io_buffer_get_bytes(buffer, &raw_base, &raw_size);
+	bool locked = !(buffer_flags & RB_IO_BUFFER_LOCKED);
+	if (locked) {
+		rb_io_buffer_lock(buffer);
 	}
 	
-	return rb_fiber_scheduler_io_result(total, 0);
+	struct io_write_compat_arguments arguments = {
+		.self = self,
+		.selector = selector,
+		.fiber = fiber,
+		.io = io,
+		.buffer = buffer,
+		.base = (const char *)base,
+		.size = size,
+		.length = length,
+		.offset = offset,
+		.from = 0,
+		.positional = false,
+		.locked = locked,
+	};
+	
+	VALUE result = rb_ensure(io_write_compat_body, (VALUE)&arguments, io_write_compat_ensure, (VALUE)&arguments);
+	RB_GC_GUARD(buffer);
+	return result;
 #endif
 }
 
@@ -1593,13 +1718,13 @@ VALUE IO_Event_Selector_URing_io_pwrite(VALUE self, VALUE fiber, VALUE io, VALUE
 	
 	return rb_io_buffer_locked_for_reading(buffer, io_write_locked, (VALUE)&arguments);
 #else
+	off_t from = NUM2OFFT(_from);
+	size_t length = NUM2SIZET(_first);
+	size_t offset = NUM2SIZET(_second);
+	
 	const void *base;
 	size_t size;
 	rb_io_buffer_get_bytes_for_reading(buffer, &base, &size);
-	
-	size_t length = NUM2SIZET(_first);
-	size_t offset = NUM2SIZET(_second);
-	size_t total = 0;
 	
 	if (length > size) {
 		rb_raise(rb_eRuntimeError, "Length exceeds size of buffer!");
@@ -1611,30 +1736,33 @@ VALUE IO_Event_Selector_URing_io_pwrite(VALUE self, VALUE fiber, VALUE io, VALUE
 	} else if (offset == size) {
 		return rb_fiber_scheduler_io_result(0, 0);
 	}
-	off_t from = NUM2OFFT(_from);
-	int descriptor = IO_Event_Selector_io_descriptor(io);
-	size_t maximum_size = size - offset;
-	while (maximum_size) {
-		int result = io_write(selector, fiber, descriptor, (char*)base+offset, maximum_size, from);
-		
-		if (result > 0) {
-			total += result;
-			offset += result;
-			from += result;
-			if ((size_t)result >= length) break;
-			length -= result;
-		} else if (result == 0) {
-			break;
-		} else if (length > 0 && IO_Event_try_again(-result)) {
-			IO_Event_Selector_URing_io_wait(self, fiber, io, RB_INT2NUM(IO_EVENT_WRITABLE));
-		} else {
-			return rb_fiber_scheduler_io_result(-1, -result);
-		}
-		
-		maximum_size = size - offset;
+	
+	void *raw_base;
+	size_t raw_size;
+	enum rb_io_buffer_flags buffer_flags = rb_io_buffer_get_bytes(buffer, &raw_base, &raw_size);
+	bool locked = !(buffer_flags & RB_IO_BUFFER_LOCKED);
+	if (locked) {
+		rb_io_buffer_lock(buffer);
 	}
 	
-	return rb_fiber_scheduler_io_result(total, 0);
+	struct io_write_compat_arguments arguments = {
+		.self = self,
+		.selector = selector,
+		.fiber = fiber,
+		.io = io,
+		.buffer = buffer,
+		.base = (const char *)base,
+		.size = size,
+		.length = length,
+		.offset = offset,
+		.from = from,
+		.positional = true,
+		.locked = locked,
+	};
+	
+	VALUE result = rb_ensure(io_write_compat_body, (VALUE)&arguments, io_write_compat_ensure, (VALUE)&arguments);
+	RB_GC_GUARD(buffer);
+	return result;
 #endif
 }
 
