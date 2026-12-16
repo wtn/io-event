@@ -8,6 +8,7 @@
 #include "../array.h"
 
 #include <liburing.h>
+#include <limits.h>
 #include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -1129,8 +1130,9 @@ io_read_submit(VALUE _arguments)
 	
 	if (DEBUG) fprintf(stderr, "io_read_submit:io_uring_prep_read(waiting=%p, completion=%p, descriptor=%d, buffer=%p, length=%ld)\n", (void*)arguments->waiting, (void*)arguments->waiting->completion, arguments->descriptor, arguments->buffer, arguments->length);
 	
+	unsigned nbytes = arguments->length > INT_MAX ? (unsigned)INT_MAX : (unsigned)arguments->length;
 	struct io_uring_sqe *sqe = io_get_sqe(selector);
-	io_uring_prep_read(sqe, arguments->descriptor, arguments->buffer, arguments->length, arguments->offset);
+	io_uring_prep_read(sqe, arguments->descriptor, arguments->buffer, nbytes, arguments->offset);
 	io_uring_sqe_set_data(sqe, arguments->waiting->completion);
 	io_uring_submit_pending(selector);
 	
@@ -1274,7 +1276,7 @@ VALUE IO_Event_Selector_URing_io_read(VALUE self, VALUE fiber, VALUE io, VALUE b
 		// If we schedule this read into the URing, it will block until data is available, rather than returning immediately.
 		int state = IO_Event_Selector_nonblock_set(descriptor);
 		
-		int result = read(descriptor, (char*)base+offset, maximum_size);
+		ssize_t result = read(descriptor, (char*)base+offset, maximum_size);
 		int error = errno;
 		
 		IO_Event_Selector_nonblock_restore(descriptor, state);
@@ -1396,8 +1398,9 @@ io_write_submit(VALUE _argument)
 	
 	if (DEBUG) fprintf(stderr, "io_write_submit:io_uring_prep_write(waiting=%p, completion=%p, descriptor=%d, buffer=%p, length=%ld)\n", (void*)arguments->waiting, (void*)arguments->waiting->completion, arguments->descriptor, arguments->buffer, arguments->length);
 	
+	unsigned nbytes = arguments->length > INT_MAX ? (unsigned)INT_MAX : (unsigned)arguments->length;
 	struct io_uring_sqe *sqe = io_get_sqe(selector);
-	io_uring_prep_write(sqe, arguments->descriptor, arguments->buffer, arguments->length, arguments->offset);
+	io_uring_prep_write(sqe, arguments->descriptor, arguments->buffer, nbytes, arguments->offset);
 	io_uring_sqe_set_data(sqe, arguments->waiting->completion);
 	io_uring_submit_pending(selector);
 	
