@@ -274,11 +274,18 @@ int IO_Event_Selector_EPoll_Waiting_register(struct IO_Event_Selector_EPoll *sel
 {
 	struct IO_Event_Selector_EPoll_Descriptor *epoll_descriptor = IO_Event_Selector_EPoll_Descriptor_lookup(selector, descriptor);
 	
+	enum IO_Event previous_waiting_events = epoll_descriptor->waiting_events;
+	VALUE previous_io = epoll_descriptor->io;
+	
 	// We are waiting for these events:
 	epoll_descriptor->waiting_events |= waiting->events;
 	
 	int result = IO_Event_Selector_EPoll_Descriptor_update(selector, io, descriptor, epoll_descriptor);
-	if (result == -1) return -1;
+	if (result == -1) {
+		epoll_descriptor->waiting_events = previous_waiting_events;
+		RB_OBJ_WRITE(selector->backend.self, &epoll_descriptor->io, previous_waiting_events ? previous_io : 0);
+		return -1;
+	}
 	
 	IO_Event_List_prepend(&epoll_descriptor->list, &waiting->list);
 	
@@ -286,10 +293,30 @@ int IO_Event_Selector_EPoll_Waiting_register(struct IO_Event_Selector_EPoll *sel
 }
 
 inline static
-void IO_Event_Selector_EPoll_Waiting_cancel(struct IO_Event_Selector_EPoll_Waiting *waiting)
+void IO_Event_Selector_EPoll_Waiting_cancel(struct IO_Event_Selector_EPoll *selector, int descriptor, struct IO_Event_Selector_EPoll_Waiting *waiting)
 {
-	IO_Event_List_pop(&waiting->list);
+	IO_Event_List_free(&waiting->list);
 	waiting->fiber = 0;
+	
+	if (selector->descriptor < 0 || selector->owner != getpid()) {
+		return;
+	}
+	
+	struct IO_Event_Selector_EPoll_Descriptor *epoll_descriptor = IO_Event_Selector_EPoll_Descriptor_lookup(selector, descriptor);
+	
+	enum IO_Event waiting_events = 0;
+	struct IO_Event_List *list = &epoll_descriptor->list;
+	struct IO_Event_List *node = list->tail;
+	while (node != list) {
+		if (node->type) {
+			struct IO_Event_Selector_EPoll_Waiting *other = (struct IO_Event_Selector_EPoll_Waiting *)node;
+			waiting_events |= other->events;
+		}
+		node = node->tail;
+	}
+	
+	epoll_descriptor->waiting_events = waiting_events;
+	IO_Event_Selector_EPoll_Descriptor_update(selector, epoll_descriptor->io, descriptor, epoll_descriptor);
 }
 
 void IO_Event_Selector_EPoll_Descriptor_initialize(void *element)
@@ -465,9 +492,8 @@ static
 VALUE process_wait_ensure(VALUE _arguments) {
 	struct process_wait_arguments *arguments = (struct process_wait_arguments *)_arguments;
 	
+	IO_Event_Selector_EPoll_Waiting_cancel(arguments->selector, arguments->descriptor, arguments->waiting);
 	close(arguments->descriptor);
-	
-	IO_Event_Selector_EPoll_Waiting_cancel(arguments->waiting);
 	
 	return Qnil;
 }
@@ -530,13 +556,14 @@ VALUE IO_Event_Selector_EPoll_process_wait(VALUE self, VALUE fiber, VALUE _pid, 
 struct io_wait_arguments {
 	struct IO_Event_Selector_EPoll *selector;
 	struct IO_Event_Selector_EPoll_Waiting *waiting;
+	int descriptor;
 };
 
 static
 VALUE io_wait_ensure(VALUE _arguments) {
 	struct io_wait_arguments *arguments = (struct io_wait_arguments *)_arguments;
 	
-	IO_Event_Selector_EPoll_Waiting_cancel(arguments->waiting);
+	IO_Event_Selector_EPoll_Waiting_cancel(arguments->selector, arguments->descriptor, arguments->waiting);
 	
 	return Qnil;
 };
@@ -585,6 +612,7 @@ VALUE IO_Event_Selector_EPoll_io_wait(VALUE self, VALUE fiber, VALUE io, VALUE e
 	struct io_wait_arguments io_wait_arguments = {
 		.selector = selector,
 		.waiting = &waiting,
+		.descriptor = descriptor,
 	};
 	
 	return rb_ensure(io_wait_transfer, (VALUE)&io_wait_arguments, io_wait_ensure, (VALUE)&io_wait_arguments);
