@@ -141,18 +141,15 @@ static
 void close_internal(struct IO_Event_Selector_URing *selector)
 {
 	if (selector->owner == getpid()) {
-		if (selector->interrupt.descriptor >= 0) {
-			IO_Event_Interrupt_close(&selector->interrupt);
-			selector->interrupt.descriptor = -1;
-			selector->wakeup_registered = 0;
-		}
+		IO_Event_Interrupt_close(&selector->interrupt);
+		selector->wakeup_registered = 0;
 		
 		if (selector->ring.ring_fd >= 0) {
 			io_uring_queue_exit(&selector->ring);
 			selector->ring.ring_fd = -1;
 		}
 	} else {
-		selector->interrupt.descriptor = -1;
+		IO_Event_Interrupt_initialize(&selector->interrupt);
 		selector->wakeup_registered = 0;
 		selector->ring.ring_fd = -1;
 	}
@@ -309,7 +306,7 @@ VALUE IO_Event_Selector_URing_allocate(VALUE self) {
 	selector->ring.ring_fd = -1;
 	selector->owner = 0;
 	
-	selector->interrupt.descriptor = -1;
+	IO_Event_Interrupt_initialize(&selector->interrupt);
 	selector->wakeup_registered = 0;
 	
 	IO_Event_List_initialize(&selector->free_list);
@@ -322,6 +319,14 @@ VALUE IO_Event_Selector_URing_allocate(VALUE self) {
 }
 
 #pragma mark - Methods
+
+static VALUE
+uring_interrupt_open(VALUE _selector)
+{
+	struct IO_Event_Selector_URing *selector = (struct IO_Event_Selector_URing *)_selector;
+	IO_Event_Interrupt_open(&selector->interrupt);
+	return Qnil;
+}
 
 VALUE IO_Event_Selector_URing_initialize(VALUE self, VALUE loop) {
 	struct IO_Event_Selector_URing *selector = NULL;
@@ -376,11 +381,11 @@ VALUE IO_Event_Selector_URing_initialize(VALUE self, VALUE loop) {
 	// Interrupt for cross-thread wakeup: another thread calls signal(); the owner
 	// thread submits an async read before each blocking wait so the ring wakes up
 	// without the waking thread ever touching the SQ.
-	IO_Event_Interrupt_open(&selector->interrupt);
-	if (selector->interrupt.descriptor < 0) {
-		io_uring_queue_exit(&selector->ring);
-		selector->ring.ring_fd = -1;
-		rb_sys_fail("IO_Event_Selector_URing_initialize:IO_Event_Interrupt_open");
+	int state = 0;
+	rb_protect(uring_interrupt_open, (VALUE)selector, &state);
+	if (state) {
+		close_internal(selector);
+		rb_jump_tag(state);
 	}
 	
 	return self;

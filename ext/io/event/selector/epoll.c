@@ -127,13 +127,15 @@ void IO_Event_Selector_EPoll_Type_compact(void *_selector)
 static
 void close_internal(struct IO_Event_Selector_EPoll *selector)
 {
-	if (selector->descriptor >= 0) {
-		if (selector->owner == getpid()) {
+	if (selector->owner == getpid()) {
+		if (selector->descriptor >= 0) {
 			close(selector->descriptor);
-			IO_Event_Interrupt_close(&selector->interrupt);
+			selector->descriptor = -1;
 		}
-		
+		IO_Event_Interrupt_close(&selector->interrupt);
+	} else {
 		selector->descriptor = -1;
+		IO_Event_Interrupt_initialize(&selector->interrupt);
 	}
 }
 
@@ -315,6 +317,7 @@ VALUE IO_Event_Selector_EPoll_allocate(VALUE self) {
 	IO_Event_Selector_initialize(&selector->backend, self, Qnil);
 	selector->descriptor = -1;
 	selector->owner = 0;
+	IO_Event_Interrupt_initialize(&selector->interrupt);
 	selector->descriptors.element_initialize = IO_Event_Selector_EPoll_Descriptor_initialize;
 	selector->descriptors.element_free = IO_Event_Selector_EPoll_Descriptor_free;
 	IO_Event_Array_initialize(&selector->descriptors, IO_EVENT_ARRAY_DEFAULT_COUNT, sizeof(struct IO_Event_Selector_EPoll_Descriptor));
@@ -337,6 +340,15 @@ void IO_Event_Interrupt_add(struct IO_Event_Interrupt *interrupt, struct IO_Even
 	}
 }
 
+static VALUE
+epoll_interrupt_setup(VALUE _selector)
+{
+	struct IO_Event_Selector_EPoll *selector = (struct IO_Event_Selector_EPoll *)_selector;
+	IO_Event_Interrupt_open(&selector->interrupt);
+	IO_Event_Interrupt_add(&selector->interrupt, selector);
+	return Qnil;
+}
+
 VALUE IO_Event_Selector_EPoll_initialize(VALUE self, VALUE loop) {
 	struct IO_Event_Selector_EPoll *selector = NULL;
 	TypedData_Get_Struct(self, struct IO_Event_Selector_EPoll, &IO_Event_Selector_EPoll_Type, selector);
@@ -353,8 +365,12 @@ VALUE IO_Event_Selector_EPoll_initialize(VALUE self, VALUE loop) {
 		rb_update_max_fd(selector->descriptor);
 	}
 	
-	IO_Event_Interrupt_open(&selector->interrupt);
-	IO_Event_Interrupt_add(&selector->interrupt, selector);
+	int state = 0;
+	rb_protect(epoll_interrupt_setup, (VALUE)selector, &state);
+	if (state) {
+		close_internal(selector);
+		rb_jump_tag(state);
+	}
 	
 	return self;
 }

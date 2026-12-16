@@ -294,6 +294,9 @@ VALUE IO_Event_Selector_KQueue_allocate(VALUE self) {
 	IO_Event_Selector_initialize(&selector->backend, self, Qnil);
 	selector->descriptor = -1;
 	selector->owner = 0;
+#ifdef IO_EVENT_SELECTOR_KQUEUE_USE_INTERRUPT
+	IO_Event_Interrupt_initialize(&selector->interrupt);
+#endif
 	selector->descriptors.element_initialize = IO_Event_Selector_KQueue_Descriptor_initialize;
 	selector->descriptors.element_free = IO_Event_Selector_KQueue_Descriptor_free;
 	

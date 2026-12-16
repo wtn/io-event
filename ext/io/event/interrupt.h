@@ -23,6 +23,7 @@ static inline int IO_Event_Interrupt_descriptor(struct IO_Event_Interrupt *inter
 }
 #endif
 
+void IO_Event_Interrupt_initialize(struct IO_Event_Interrupt *interrupt);
 void IO_Event_Interrupt_open(struct IO_Event_Interrupt *interrupt);
 void IO_Event_Interrupt_close(struct IO_Event_Interrupt *interrupt);
 
