@@ -7,6 +7,8 @@
 #include "../array.h"
 
 #include <sys/epoll.h>
+#include <limits.h>
+#include <math.h>
 #include <time.h>
 #include <errno.h>
 #include <unistd.h>
@@ -868,19 +870,54 @@ struct timespec * make_timeout(VALUE duration, struct timespec * storage) {
 		return NULL;
 	}
 	
-	if (RB_INTEGER_TYPE_P(duration)) {
-		storage->tv_sec = NUM2TIMET(duration);
-		storage->tv_nsec = 0;
+	if (FIXNUM_P(duration)) {
+		long value = FIX2LONG(duration);
+		if (value <= 0) {
+			storage->tv_sec = 0;
+			storage->tv_nsec = 0;
+			return storage;
+		}
 		
+		if (value >= (long)(INT64_MAX / 1000000000LL)) {
+			return NULL;
+		}
+		
+		storage->tv_sec = value;
+		storage->tv_nsec = 0;
 		return storage;
 	}
 	
 	duration = rb_to_float(duration);
 	double value = RFLOAT_VALUE(duration);
-	time_t seconds = value;
+	
+	if (isnan(value)) {
+		rb_raise(rb_eArgError, "Duration cannot be NaN!");
+	}
+	
+	if (value <= 0.0) {
+		storage->tv_sec = 0;
+		storage->tv_nsec = 0;
+		return storage;
+	}
+	
+	if (isinf(value) || value >= (double)(INT64_MAX / 1000000000LL)) {
+		return NULL;
+	}
+	
+	double integral;
+	double fractional = modf(value, &integral);
+	long nanoseconds = (long)(fractional * 1000000000.0);
+	time_t seconds = (time_t)integral;
+	
+	if (nanoseconds >= 1000000000L) {
+		seconds += 1;
+		nanoseconds = 0;
+	} else if (nanoseconds < 0) {
+		nanoseconds = 0;
+	}
 	
 	storage->tv_sec = seconds;
-	storage->tv_nsec = (value - seconds) * 1000000000L;
+	storage->tv_nsec = nanoseconds;
 	
 	return storage;
 }
@@ -919,11 +956,22 @@ static int make_timeout_ms(struct timespec * timeout) {
 		return -1;
 	}
 	
-	if (timeout_is_nonblocking(timeout)) {
+	if (timeout->tv_sec < 0 || (timeout->tv_sec == 0 && timeout->tv_nsec <= 0)) {
 		return 0;
 	}
 	
-	return (timeout->tv_sec * 1000) + (timeout->tv_nsec / 1000000);
+	if (timeout->tv_sec > INT_MAX / 1000) {
+		return INT_MAX;
+	}
+	
+	int ms_from_sec = (int)(timeout->tv_sec * 1000);
+	int ms_from_nsec = (int)((timeout->tv_nsec + 999999L) / 1000000L);
+	
+	if (ms_from_sec > INT_MAX - ms_from_nsec) {
+		return INT_MAX;
+	}
+	
+	return ms_from_sec + ms_from_nsec;
 }
 
 static
