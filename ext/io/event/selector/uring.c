@@ -1136,6 +1136,10 @@ io_read_submit(VALUE _arguments)
 	
 	IO_Event_Selector_loop_yield(&selector->backend);
 	
+	if (arguments->waiting->completion) {
+		IO_Event_Selector_URing_Waiting_cancel_and_wait(selector, arguments->waiting);
+	}
+	
 	return RB_INT2NUM(arguments->waiting->result);
 }
 
@@ -1402,6 +1406,10 @@ io_write_submit(VALUE _argument)
 	io_uring_submit_pending(selector);
 	
 	IO_Event_Selector_loop_yield(&selector->backend);
+	
+	if (arguments->waiting->completion) {
+		IO_Event_Selector_URing_Waiting_cancel_and_wait(selector, arguments->waiting);
+	}
 	
 	return RB_INT2NUM(arguments->waiting->result);
 }
