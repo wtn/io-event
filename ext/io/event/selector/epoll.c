@@ -481,8 +481,19 @@ VALUE IO_Event_Selector_EPoll_process_wait(VALUE self, VALUE fiber, VALUE _pid, 
 	pid_t pid = NUM2PIDT(_pid);
 	int flags = NUM2INT(_flags);
 	
-	// `pidfd_open` can only refer to a specific process, so waiting for any child or a process group (pid <= 0) is delegated to the threaded fallback:
-	if (pid <= 0) {
+	if (flags & WNOHANG) {
+		return IO_Event_Selector_process_status_wait(pid, flags);
+	}
+	
+	int non_exit_flags = 0;
+#ifdef WUNTRACED
+	non_exit_flags |= WUNTRACED;
+#endif
+#ifdef WCONTINUED
+	non_exit_flags |= WCONTINUED;
+#endif
+	// `pidfd_open` can only refer to a specific process exiting, so other waits are delegated to the threaded fallback:
+	if (pid <= 0 || (flags & non_exit_flags)) {
 		return IO_Event_Selector_process_wait(pid, flags);
 	}
 	

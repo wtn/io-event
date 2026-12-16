@@ -671,6 +671,11 @@ static inline int process_wait_status_from_siginfo(const siginfo_t *siginfo) {
 			return process_wait_status_signaled(siginfo->si_status);
 		case CLD_DUMPED:
 			return process_wait_status_signaled(siginfo->si_status) | 0x80;
+		case CLD_STOPPED:
+		case CLD_TRAPPED:
+			return ((siginfo->si_status & 0xff) << 8) | 0x7f;
+		case CLD_CONTINUED:
+			return 0xffff;
 		default:
 			return 0;
 	}
@@ -749,9 +754,20 @@ VALUE IO_Event_Selector_URing_process_wait(VALUE self, VALUE fiber, VALUE _pid, 
 	pid_t pid = NUM2PIDT(_pid);
 	int flags = NUM2INT(_flags);
 	
+	if (flags & WNOHANG) {
+		return IO_Event_Selector_process_status_wait(pid, flags);
+	}
+	
 #ifndef IO_EVENT_SELECTOR_URING_USE_WAITID
-	// `pidfd_open` can only refer to a specific process, so waiting for any child or a process group (pid <= 0) is delegated to the threaded fallback:
-	if (pid <= 0) {
+	int non_exit_flags = 0;
+#ifdef WUNTRACED
+	non_exit_flags |= WUNTRACED;
+#endif
+#ifdef WCONTINUED
+	non_exit_flags |= WCONTINUED;
+#endif
+	// `pidfd_open` can only refer to a specific process exiting, so other waits are delegated to the threaded fallback:
+	if (pid <= 0 || (flags & non_exit_flags)) {
 		return IO_Event_Selector_process_wait(pid, flags);
 	}
 	
@@ -787,13 +803,20 @@ VALUE IO_Event_Selector_URing_process_wait(VALUE self, VALUE fiber, VALUE _pid, 
 #ifdef IO_EVENT_SELECTOR_URING_USE_WAITID
 	id_t id;
 	idtype_t idtype = process_waitid_type(pid, &id);
+	int waitid_options = WEXITED;
+#ifdef WUNTRACED
+	if (flags & WUNTRACED) waitid_options |= WSTOPPED;
+#endif
+#ifdef WCONTINUED
+	if (flags & WCONTINUED) waitid_options |= WCONTINUED;
+#endif
 	if (DEBUG) fprintf(stderr, "IO_Event_Selector_URing_process_wait:io_uring_prep_waitid(fiber=%p, idtype=%d, id=%d, flags=%d)\n", (void*)fiber, idtype, (int)id, flags);
 #ifdef HAVE_RB_PROCESS_STATUS_FOR
 	// Reap the child directly; the completion contains enough information to construct the Ruby process status value:
-	io_uring_prep_waitid(sqe, idtype, id, &process_wait_arguments.siginfo, WEXITED, 0);
+	io_uring_prep_waitid(sqe, idtype, id, &process_wait_arguments.siginfo, waitid_options, 0);
 #else
 	// `WNOWAIT` leaves the child in a waitable state so we can reap it with `rb_process_status_wait` afterwards and build a correct `Process::Status`:
-	io_uring_prep_waitid(sqe, idtype, id, &process_wait_arguments.siginfo, WEXITED | WNOWAIT, 0);
+	io_uring_prep_waitid(sqe, idtype, id, &process_wait_arguments.siginfo, waitid_options | WNOWAIT, 0);
 #endif
 #else
 	if (DEBUG) fprintf(stderr, "IO_Event_Selector_URing_process_wait:io_uring_prep_poll_add(%p)\n", (void*)fiber);
