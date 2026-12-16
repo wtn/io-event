@@ -469,6 +469,8 @@ VALUE IO_Event_Selector_URing_ready_p(VALUE self) {
 
 #pragma mark - Submission Queue
 
+static unsigned select_process_completions(struct IO_Event_Selector_URing *selector);
+
 static
 void IO_Event_Selector_URing_dump_completion_queue(struct IO_Event_Selector_URing *selector)
 {
@@ -504,7 +506,17 @@ int io_uring_submit_all(struct IO_Event_Selector_URing *selector, bool yield) {
 		int result = io_uring_submit(&selector->ring);
 		
 		if (result == -EBUSY || result == -EAGAIN) {
-			if (yield) IO_Event_Selector_yield(&selector->backend);
+			if (!yield) {
+				return result;
+			}
+			
+			if (selector->backend.loop == IO_Event_Fiber_current()) {
+				if (select_process_completions(selector) == 0) {
+					rb_syserr_fail(-result, "io_uring_submit_all:io_uring_submit");
+				}
+			} else {
+				IO_Event_Selector_yield(&selector->backend);
+			}
 		} else if (result < 0) {
 			rb_syserr_fail(-result, "io_uring_submit_all:io_uring_submit");
 			return result;
@@ -1737,7 +1749,10 @@ int select_internal_without_gvl(struct select_arguments *arguments) {
 		selector->wakeup_registered = 1;
 	}
 	
-	io_uring_submit_flush(selector);
+	int flushed = io_uring_submit_flush(selector);
+	if (flushed < 0) {
+		return 1;
+	}
 	
 	arguments->result = -EINTR;
 	IO_Event_Selector_blocking_operation(&selector->backend, select_internal, (void *)arguments, RUBY_UBF_IO, 0);
@@ -1756,7 +1771,7 @@ int select_internal_without_gvl(struct select_arguments *arguments) {
 	return 0;
 }
 
-static inline
+static
 unsigned select_process_completions(struct IO_Event_Selector_URing *selector) {
 	struct io_uring *ring = &selector->ring;
 	unsigned completed = 0;
