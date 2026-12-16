@@ -323,12 +323,9 @@ VALUE IO_Event_Selector_URing_allocate(VALUE self) {
 
 #pragma mark - Methods
 
-VALUE IO_Event_Selector_URing_initialize(VALUE self, VALUE loop) {
-	struct IO_Event_Selector_URing *selector = NULL;
-	TypedData_Get_Struct(self, struct IO_Event_Selector_URing, &IO_Event_Selector_URing_Type, selector);
-	
-	IO_Event_Selector_initialize(&selector->backend, self, loop);
-	
+static int
+io_uring_queue_init_with_fallback(unsigned entries, struct io_uring *ring)
+{
 	unsigned int flags = 0;
 	// IORING_SETUP_SINGLE_ISSUER (kernel 6.0+): only the owner thread submits SQEs.
 	// Safe here because wakeup() uses eventfd (no ring access from other threads).
@@ -354,16 +351,41 @@ VALUE IO_Event_Selector_URing_initialize(VALUE self, VALUE loop) {
 	flags |= IORING_SETUP_SUBMIT_ALL;
 #endif
 	
-	int result = io_uring_queue_init(URING_ENTRIES, &selector->ring, flags);
-	
-#ifdef IORING_SETUP_SUBMIT_ALL
-	if (result == -EINVAL) {
-		// IORING_SETUP_SUBMIT_ALL was added in Linux 5.18; retry without it.
-		if (DEBUG) fprintf(stderr, "IO_Event_Selector_URing_initialize: no IORING_SETUP_SUBMIT_ALL\n");
-		flags &= ~IORING_SETUP_SUBMIT_ALL;
-		result = io_uring_queue_init(URING_ENTRIES, &selector->ring, flags);
-	}
+	static const unsigned int fallback_masks[] = {
+#ifdef IORING_SETUP_DEFER_TASKRUN
+		IORING_SETUP_DEFER_TASKRUN,
 #endif
+#ifdef IORING_SETUP_SINGLE_ISSUER
+		IORING_SETUP_SINGLE_ISSUER,
+#endif
+#ifdef IORING_SETUP_TASKRUN_FLAG
+		IORING_SETUP_TASKRUN_FLAG,
+#endif
+#ifdef IORING_SETUP_SUBMIT_ALL
+		IORING_SETUP_SUBMIT_ALL,
+#endif
+		0,
+	};
+	
+	int result = io_uring_queue_init(entries, ring, flags);
+	
+	for (size_t i = 0; result == -EINVAL && fallback_masks[i] != 0; i += 1) {
+		if (flags & fallback_masks[i]) {
+			flags &= ~fallback_masks[i];
+			result = io_uring_queue_init(entries, ring, flags);
+		}
+	}
+	
+	return result;
+}
+
+VALUE IO_Event_Selector_URing_initialize(VALUE self, VALUE loop) {
+	struct IO_Event_Selector_URing *selector = NULL;
+	TypedData_Get_Struct(self, struct IO_Event_Selector_URing, &IO_Event_Selector_URing_Type, selector);
+	
+	IO_Event_Selector_initialize(&selector->backend, self, loop);
+	
+	int result = io_uring_queue_init_with_fallback(URING_ENTRIES, &selector->ring);
 	
 	if (result < 0) {
 		rb_syserr_fail(-result, "IO_Event_Selector_URing_initialize:io_uring_queue_init");
@@ -1915,27 +1937,7 @@ static int IO_Event_Selector_URing_futex_waitv_supported = 0;
 static int IO_Event_Selector_URing_supported_p(void) {
 	struct io_uring ring;
 	
-	unsigned int flags = 0;
-#ifdef IORING_SETUP_SINGLE_ISSUER
-	flags |= IORING_SETUP_SINGLE_ISSUER;
-#endif
-#ifdef IORING_SETUP_DEFER_TASKRUN
-	flags |= IORING_SETUP_DEFER_TASKRUN;
-#endif
-#ifdef IORING_SETUP_TASKRUN_FLAG
-	flags |= IORING_SETUP_TASKRUN_FLAG;
-#endif
-#ifdef IORING_SETUP_SUBMIT_ALL
-	flags |= IORING_SETUP_SUBMIT_ALL;
-#endif
-	int result = io_uring_queue_init(32, &ring, flags);
-	
-#ifdef IORING_SETUP_SUBMIT_ALL
-	if (result == -EINVAL) {
-		flags &= ~IORING_SETUP_SUBMIT_ALL;
-		result = io_uring_queue_init(32, &ring, flags);
-	}
-#endif
+	int result = io_uring_queue_init_with_fallback(32, &ring);
 	
 	if (result < 0) {
 		rb_warn("io_uring_queue_init() was available at compile time but failed at run time: %s\n", strerror(-result));
