@@ -170,6 +170,14 @@ void IO_Event_Selector_URing_Type_free(void *_selector)
 	xfree(selector);
 }
 
+static inline
+void IO_Event_Selector_URing_check_open(struct IO_Event_Selector_URing *selector)
+{
+	if (selector->ring.ring_fd < 0 || selector->owner != getpid()) {
+		rb_raise(rb_eIOError, "Selector is closed!");
+	}
+}
+
 static
 size_t IO_Event_Selector_URing_Type_size(const void *_selector)
 {
@@ -547,11 +555,13 @@ void io_uring_submit_pending(struct IO_Event_Selector_URing *selector) {
 }
 
 struct io_uring_sqe * io_get_sqe(struct IO_Event_Selector_URing *selector) {
+	IO_Event_Selector_URing_check_open(selector);
 	struct io_uring_sqe *sqe = io_uring_get_sqe(&selector->ring);
 	
 	while (sqe == NULL) {
 		// The submit queue is full, we need to drain it:	
 		io_uring_submit_now(selector);
+		IO_Event_Selector_URing_check_open(selector);
 		
 		sqe = io_uring_get_sqe(&selector->ring);
 	}
@@ -562,6 +572,7 @@ struct io_uring_sqe * io_get_sqe(struct IO_Event_Selector_URing *selector) {
 static
 void IO_Event_Selector_URing_Completion_cancel_async(struct IO_Event_Selector_URing *selector, struct IO_Event_Selector_URing_Completion *completion)
 {
+	if (selector->ring.ring_fd < 0 || selector->owner != getpid()) return;
 	if (completion->cancellation_pending) return;
 	
 	completion->cancellation_pending = true;
@@ -586,13 +597,13 @@ void IO_Event_Selector_URing_Waiting_cancel_and_wait(struct IO_Event_Selector_UR
 	int state = 0;
 	VALUE error = Qnil;
 	
-	if (waiting->completion) {
+	if (waiting->completion && selector->ring.ring_fd >= 0 && selector->owner == getpid()) {
 		IO_Event_Selector_URing_Completion_cancel_async(selector, waiting->completion);
 		
 		// The kernel may still be reading from or writing to the supplied buffer.
 		// Keep the C frame, buffer lock and completion record alive until the
 		// original operation CQE confirms that it can no longer access memory.
-		while (waiting->completion) {
+		while (waiting->completion && selector->ring.ring_fd >= 0 && selector->owner == getpid()) {
 			int current_state = 0;
 			rb_protect(IO_Event_Selector_URing_Waiting_wait_yield, (VALUE)selector, &current_state);
 			
@@ -745,6 +756,7 @@ VALUE process_wait_ensure(VALUE _arguments) {
 VALUE IO_Event_Selector_URing_process_wait(VALUE self, VALUE fiber, VALUE _pid, VALUE _flags) {
 	struct IO_Event_Selector_URing *selector = NULL;
 	TypedData_Get_Struct(self, struct IO_Event_Selector_URing, &IO_Event_Selector_URing_Type, selector);
+	IO_Event_Selector_URing_check_open(selector);
 	
 	pid_t pid = NUM2PIDT(_pid);
 	int flags = NUM2INT(_flags);
@@ -879,6 +891,7 @@ static VALUE futex_wait_transfer(VALUE _arguments) {
 static VALUE IO_Event_Selector_URing_futex_wait(VALUE self, VALUE fiber, VALUE futex, VALUE expected_value) {
 	struct IO_Event_Selector_URing *selector = NULL;
 	TypedData_Get_Struct(self, struct IO_Event_Selector_URing, &IO_Event_Selector_URing_Type, selector);
+	IO_Event_Selector_URing_check_open(selector);
 	struct futex_wait_arguments arguments = {
 		.selector = selector,
 		.waiting = {.fiber = fiber},
@@ -969,6 +982,7 @@ static VALUE futex_waitv_transfer(VALUE _arguments) {
 static VALUE IO_Event_Selector_URing_futex_waitv(VALUE self, VALUE fiber, VALUE entries) {
 	struct IO_Event_Selector_URing *selector = NULL;
 	TypedData_Get_Struct(self, struct IO_Event_Selector_URing, &IO_Event_Selector_URing_Type, selector);
+	IO_Event_Selector_URing_check_open(selector);
 	
 	struct futex_waitv vector[FUTEX_WAITV_MAX];
 	VALUE futexes = IO_Event_Futex_prepare_waitv(entries, vector);
@@ -1060,6 +1074,7 @@ VALUE io_wait_transfer(VALUE _arguments) {
 VALUE IO_Event_Selector_URing_io_wait(VALUE self, VALUE fiber, VALUE io, VALUE events) {
 	struct IO_Event_Selector_URing *selector = NULL;
 	TypedData_Get_Struct(self, struct IO_Event_Selector_URing, &IO_Event_Selector_URing_Type, selector);
+	IO_Event_Selector_URing_check_open(selector);
 	
 	int descriptor = IO_Event_Selector_io_descriptor(io);
 	
@@ -1236,6 +1251,7 @@ io_read_locked(void *base, size_t size, VALUE _arguments)
 VALUE IO_Event_Selector_URing_io_read(VALUE self, VALUE fiber, VALUE io, VALUE buffer, VALUE _first, VALUE _second) {
 	struct IO_Event_Selector_URing *selector = NULL;
 	TypedData_Get_Struct(self, struct IO_Event_Selector_URing, &IO_Event_Selector_URing_Type, selector);
+	IO_Event_Selector_URing_check_open(selector);
 	
 #if RUBY_FIBER_SCHEDULER_VERSION >= 4
 	struct io_read_locked_arguments arguments = {
@@ -1322,6 +1338,7 @@ static VALUE IO_Event_Selector_URing_io_read_compatible(int argc, VALUE *argv, V
 VALUE IO_Event_Selector_URing_io_pread(VALUE self, VALUE fiber, VALUE io, VALUE buffer, VALUE _from, VALUE _first, VALUE _second) {
 	struct IO_Event_Selector_URing *selector = NULL;
 	TypedData_Get_Struct(self, struct IO_Event_Selector_URing, &IO_Event_Selector_URing_Type, selector);
+	IO_Event_Selector_URing_check_open(selector);
 	
 #if RUBY_FIBER_SCHEDULER_VERSION >= 4
 	struct io_read_locked_arguments arguments = {
@@ -1503,6 +1520,7 @@ io_write_locked(const void *base, size_t size, VALUE _arguments)
 VALUE IO_Event_Selector_URing_io_write(VALUE self, VALUE fiber, VALUE io, VALUE buffer, VALUE _first, VALUE _second) {
 	struct IO_Event_Selector_URing *selector = NULL;
 	TypedData_Get_Struct(self, struct IO_Event_Selector_URing, &IO_Event_Selector_URing_Type, selector);
+	IO_Event_Selector_URing_check_open(selector);
 	
 #if RUBY_FIBER_SCHEDULER_VERSION >= 4
 	struct io_write_locked_arguments arguments = {
@@ -1579,6 +1597,7 @@ static VALUE IO_Event_Selector_URing_io_write_compatible(int argc, VALUE *argv, 
 VALUE IO_Event_Selector_URing_io_pwrite(VALUE self, VALUE fiber, VALUE io, VALUE buffer, VALUE _from, VALUE _first, VALUE _second) {
 	struct IO_Event_Selector_URing *selector = NULL;
 	TypedData_Get_Struct(self, struct IO_Event_Selector_URing, &IO_Event_Selector_URing_Type, selector);
+	IO_Event_Selector_URing_check_open(selector);
 	
 #if RUBY_FIBER_SCHEDULER_VERSION >= 4
 	struct io_write_locked_arguments arguments = {
@@ -1647,6 +1666,7 @@ static const int ASYNC_CLOSE = 1;
 VALUE IO_Event_Selector_URing_io_close(VALUE self, VALUE _descriptor) {
 	struct IO_Event_Selector_URing *selector = NULL;
 	TypedData_Get_Struct(self, struct IO_Event_Selector_URing, &IO_Event_Selector_URing_Type, selector);
+	IO_Event_Selector_URing_check_open(selector);
 	
 	// Ruby's fiber scheduler `io_close` hook is invoked with a raw integer file descriptor (Ruby 4.0+); it does not pass the `IO` object.
 	int descriptor = RB_NUM2INT(_descriptor);
@@ -1827,6 +1847,7 @@ unsigned select_process_completions(struct IO_Event_Selector_URing *selector) {
 VALUE IO_Event_Selector_URing_select(VALUE self, VALUE duration) {
 	struct IO_Event_Selector_URing *selector = NULL;
 	TypedData_Get_Struct(self, struct IO_Event_Selector_URing, &IO_Event_Selector_URing_Type, selector);
+	IO_Event_Selector_URing_check_open(selector);
 	
 	selector->idle_duration.tv_sec = 0;
 	selector->idle_duration.tv_nsec = 0;
@@ -1842,7 +1863,7 @@ VALUE IO_Event_Selector_URing_select(VALUE self, VALUE duration) {
 	// sq.flags whenever task work is pending; a relaxed atomic load is enough
 	// to check, and we only pay for an io_uring_enter syscall (via
 	// io_uring_get_events) when there is actually deferred work to flush.
-	if (selector->ring.flags & IORING_SETUP_DEFER_TASKRUN) {
+	if (selector->ring.ring_fd >= 0 && (selector->ring.flags & IORING_SETUP_DEFER_TASKRUN)) {
 #ifdef IORING_SETUP_TASKRUN_FLAG
 		unsigned sq_flags = __atomic_load_n(selector->ring.sq.kflags, __ATOMIC_RELAXED);
 		if (sq_flags & IORING_SQ_TASKRUN)
@@ -1855,7 +1876,15 @@ VALUE IO_Event_Selector_URing_select(VALUE self, VALUE duration) {
 	
 	int ready = IO_Event_Selector_ready_flush(&selector->backend);
 	
+	if (selector->ring.ring_fd < 0 || selector->owner != getpid()) {
+		return RB_INT2NUM(0);
+	}
+	
 	int completed = select_process_completions(selector);
+	
+	if (selector->ring.ring_fd < 0 || selector->owner != getpid()) {
+		return RB_INT2NUM(completed);
+	}
 	
 	// If we:
 	// 1. Didn't process any ready fibers, and
@@ -1872,7 +1901,7 @@ VALUE IO_Event_Selector_URing_select(VALUE self, VALUE duration) {
 		
 		arguments.timeout = make_timeout(duration, &arguments.storage);
 		
-		if (!IO_Event_Selector_ready_p(&selector->backend) && select_blocking_allowed(arguments.timeout)) {
+		if (selector->ring.ring_fd >= 0 && selector->owner == getpid() && !IO_Event_Selector_ready_p(&selector->backend) && select_blocking_allowed(arguments.timeout)) {
 			struct timespec start_time;
 			IO_Event_Time_current(&start_time);
 			
@@ -1884,7 +1913,7 @@ VALUE IO_Event_Selector_URing_select(VALUE self, VALUE duration) {
 			IO_Event_Time_elapsed(&start_time, &end_time, &selector->idle_duration);
 			
 			// After waiting/flushing the SQ, check if there are any completions:
-			if (result > 0) {
+			if (result > 0 && selector->ring.ring_fd >= 0 && selector->owner == getpid()) {
 				completed = select_process_completions(selector);
 			}
 		}
@@ -1896,6 +1925,10 @@ VALUE IO_Event_Selector_URing_select(VALUE self, VALUE duration) {
 VALUE IO_Event_Selector_URing_wakeup(VALUE self) {
 	struct IO_Event_Selector_URing *selector = NULL;
 	TypedData_Get_Struct(self, struct IO_Event_Selector_URing, &IO_Event_Selector_URing_Type, selector);
+	
+	if (selector->ring.ring_fd < 0 || selector->owner != getpid() || IO_Event_Interrupt_descriptor(&selector->interrupt) < 0) {
+		return Qfalse;
+	}
 	
 	// Wake the selector by signalling the interrupt. This is safe from any thread
 	// and never touches the ring's SQ, which is required for IORING_SETUP_SINGLE_ISSUER.

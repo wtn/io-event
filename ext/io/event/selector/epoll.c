@@ -149,6 +149,14 @@ void IO_Event_Selector_EPoll_Type_free(void *_selector)
 	xfree(selector);
 }
 
+static inline
+void IO_Event_Selector_EPoll_check_open(struct IO_Event_Selector_EPoll *selector)
+{
+	if (selector->descriptor < 0 || selector->owner != getpid()) {
+		rb_raise(rb_eIOError, "Selector is closed!");
+	}
+}
+
 static
 size_t IO_Event_Selector_EPoll_Type_size(const void *_selector)
 {
@@ -477,6 +485,7 @@ struct IO_Event_List_Type IO_Event_Selector_EPoll_process_wait_list_type = {};
 VALUE IO_Event_Selector_EPoll_process_wait(VALUE self, VALUE fiber, VALUE _pid, VALUE _flags) {
 	struct IO_Event_Selector_EPoll *selector = NULL;
 	TypedData_Get_Struct(self, struct IO_Event_Selector_EPoll, &IO_Event_Selector_EPoll_Type, selector);
+	IO_Event_Selector_EPoll_check_open(selector);
 	
 	pid_t pid = NUM2PIDT(_pid);
 	int flags = NUM2INT(_flags);
@@ -559,6 +568,7 @@ struct IO_Event_List_Type IO_Event_Selector_EPoll_io_wait_list_type = {};
 VALUE IO_Event_Selector_EPoll_io_wait(VALUE self, VALUE fiber, VALUE io, VALUE events) {
 	struct IO_Event_Selector_EPoll *selector = NULL;
 	TypedData_Get_Struct(self, struct IO_Event_Selector_EPoll, &IO_Event_Selector_EPoll_Type, selector);
+	IO_Event_Selector_EPoll_check_open(selector);
 	
 	int descriptor = IO_Event_Selector_io_descriptor(io); 
 	
@@ -656,6 +666,10 @@ VALUE io_read_ensure(VALUE _arguments) {
 }
 
 VALUE IO_Event_Selector_EPoll_io_read(VALUE self, VALUE fiber, VALUE io, VALUE buffer, VALUE _first, VALUE _second) {
+	struct IO_Event_Selector_EPoll *selector = NULL;
+	TypedData_Get_Struct(self, struct IO_Event_Selector_EPoll, &IO_Event_Selector_EPoll_Type, selector);
+	IO_Event_Selector_EPoll_check_open(selector);
+	
 	void *base;
 	size_t size;
 	rb_io_buffer_get_bytes_for_writing(buffer, &base, &size);
@@ -788,6 +802,10 @@ VALUE io_write_ensure(VALUE _arguments) {
 };
 
 VALUE IO_Event_Selector_EPoll_io_write(VALUE self, VALUE fiber, VALUE io, VALUE buffer, VALUE _first, VALUE _second) {
+	struct IO_Event_Selector_EPoll *selector = NULL;
+	TypedData_Get_Struct(self, struct IO_Event_Selector_EPoll, &IO_Event_Selector_EPoll_Type, selector);
+	IO_Event_Selector_EPoll_check_open(selector);
+	
 	const void *base;
 	size_t size;
 	rb_io_buffer_get_bytes_for_reading(buffer, &base, &size);
@@ -1037,6 +1055,10 @@ int IO_Event_Selector_EPoll_handle(struct IO_Event_Selector_EPoll *selector, con
 		}
 	}
 	
+	if (selector->descriptor < 0 || selector->owner != getpid()) {
+		return 0;
+	}
+	
 	return IO_Event_Selector_EPoll_Descriptor_update(selector, epoll_descriptor->io, descriptor, epoll_descriptor);
 }
 
@@ -1047,6 +1069,10 @@ VALUE select_handle_events(VALUE _arguments)
 	struct IO_Event_Selector_EPoll *selector = arguments->selector;
 	
 	for (int i = 0; i < arguments->result; i += 1) {
+		if (selector->descriptor < 0 || selector->owner != getpid()) {
+			break;
+		}
+		
 		const struct epoll_event *event = &arguments->events[i];
 		if (DEBUG) fprintf(stderr, "-> fd=%d events=%d\n", event->data.fd, event->events);
 		
@@ -1074,11 +1100,16 @@ VALUE select_handle_events_ensure(VALUE _arguments)
 VALUE IO_Event_Selector_EPoll_select(VALUE self, VALUE duration) {
 	struct IO_Event_Selector_EPoll *selector = NULL;
 	TypedData_Get_Struct(self, struct IO_Event_Selector_EPoll, &IO_Event_Selector_EPoll_Type, selector);
+	IO_Event_Selector_EPoll_check_open(selector);
 	
 	selector->idle_duration.tv_sec = 0;
 	selector->idle_duration.tv_nsec = 0;
 	
 	int ready = IO_Event_Selector_ready_flush(&selector->backend);
+	
+	if (selector->descriptor < 0 || selector->owner != getpid()) {
+		return RB_INT2NUM(0);
+	}
 	
 	struct select_arguments arguments = {
 		.selector = selector,
@@ -1104,7 +1135,7 @@ VALUE IO_Event_Selector_EPoll_select(VALUE self, VALUE duration) {
 	if (!ready && !result && !IO_Event_Selector_ready_p(&selector->backend)) {
 		arguments.timeout = make_timeout(duration, &arguments.storage);
 		
-		if (select_blocking_allowed(arguments.timeout)) {
+		if (selector->descriptor >= 0 && selector->owner == getpid() && select_blocking_allowed(arguments.timeout)) {
 			struct timespec start_time;
 			IO_Event_Time_current(&start_time);
 			
@@ -1117,7 +1148,7 @@ VALUE IO_Event_Selector_EPoll_select(VALUE self, VALUE duration) {
 		}
 	}
 	
-	if (result) {
+	if (result && selector->descriptor >= 0 && selector->owner == getpid()) {
 		return rb_ensure(select_handle_events, (VALUE)&arguments, select_handle_events_ensure, (VALUE)&arguments);
 	} else {
 		return RB_INT2NUM(0);
@@ -1127,6 +1158,10 @@ VALUE IO_Event_Selector_EPoll_select(VALUE self, VALUE duration) {
 VALUE IO_Event_Selector_EPoll_wakeup(VALUE self) {
 	struct IO_Event_Selector_EPoll *selector = NULL;
 	TypedData_Get_Struct(self, struct IO_Event_Selector_EPoll, &IO_Event_Selector_EPoll_Type, selector);
+	
+	if (selector->descriptor < 0 || selector->owner != getpid()) {
+		return Qfalse;
+	}
 	
 	// If we are blocking, we can schedule a nop event to wake up the selector:
 	if (selector->backend.blocked) {
