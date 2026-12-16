@@ -574,8 +574,12 @@ VALUE IO_Event_Selector_EPoll_io_wait(VALUE self, VALUE fiber, VALUE io, VALUE e
 	
 	if (result == -1) {
 		if (errno == EPERM) {
-			IO_Event_Selector_ready_push(&selector->backend, fiber);
-			IO_Event_Selector_yield(&selector->backend);
+			if (fiber == IO_Event_Fiber_current()) {
+				IO_Event_Selector_yield(&selector->backend);
+			} else {
+				IO_Event_Selector_ready_push(&selector->backend, fiber);
+				IO_Event_Selector_loop_yield(&selector->backend);
+			}
 			return events;
 		}
 		
